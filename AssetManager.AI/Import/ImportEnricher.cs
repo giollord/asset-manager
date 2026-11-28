@@ -279,7 +279,7 @@ public sealed class ImportEnricher(
                             await SpriteSheetClassifier.RedetectWithHintAsync(resolver, o.Asset, hint, options, ct);
                 }
                 catch (Exception e) when (e is AiOutputException or HttpRequestException or System.ClientModel.ClientResultException
-                                               or InvalidOperationException or IOException or AggregateException)
+                                               or InvalidOperationException or IOException or InvalidDataException or AggregateException)
                 {
                     error = e;
                 }
@@ -296,7 +296,7 @@ public sealed class ImportEnricher(
                     else
                     {
                         // One item's failure (bad AI output, a failed re-render) fails only that item, not the import.
-                        if (error is InvalidOperationException or IOException) _log.LogError(error, "AI item failed");
+                        if (error is InvalidOperationException or IOException or InvalidDataException) _log.LogError(error, "AI item failed");
                         else _log.LogWarning("AI item request failed: {Error}", error!.Message);
                         ItemPass.MarkFailed(items.Select(i => i.Asset), error!.Message);
                         foreach (var i in items)

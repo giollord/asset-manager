@@ -65,7 +65,15 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
 
         var pool = await PoolAsync(db, asset, ct);
         if (pool.Count == 0) return [];
-        var materials = await WithItemAsync(asset, ct, item => Task.Run(() => UnmatchedMaterials(item), ct));
+        List<(string Material, string? Missing)> materials;
+        try
+        {
+            materials = await WithItemAsync(asset, ct, item => Task.Run(() => UnmatchedMaterials(item), ct));
+        }
+        catch (InvalidDataException)
+        {
+            return []; // a model the importer cannot read (e.g. an FBX older than 2011) has no materials to match
+        }
         var result = new List<MaterialToMatch>();
         foreach (var (material, missing) in materials)
         {
@@ -335,7 +343,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
             {
                 materials = await WithItemAsync(model, ct, item => Task.Run(() => UnmatchedMaterials(item), ct));
             }
-            catch (Exception e) when (e is OriginalUnavailableException or IOException or Assimp.AssimpException)
+            catch (Exception e) when (e is OriginalUnavailableException or IOException or InvalidDataException)
             {
                 continue;
             }

@@ -99,6 +99,21 @@ public class TextureMatcherTests
         Assert.Empty(await matcher.PlanAsync((await ModelAsync(kit, "Crate")).Id, Ct));
     }
 
+    /// <summary>Regression: an FBX older than 2011 (Assimp cannot read it) failed the whole AI import.</summary>
+    [Fact]
+    public async Task Model_that_cannot_be_loaded_is_not_matched()
+    {
+        var (kit, matcher, _, pack) = await SetUpAsync((pack, dir) =>
+        {
+            Write(dir, "Pack/Models/Crate.fbx", Box(new BoxOptions { Material = "Wood" }), "fbx");
+            Png(Path.Combine(pack, "Textures", "Wood_Planks.png"), "#a07040");
+        });
+        await using var _ = kit;
+        await File.WriteAllBytesAsync(Path.Combine(pack, "Models", "Crate.fbx"), "Kaydara FBX Binary  \0\u001a\0"u8.ToArray(), Ct);
+
+        Assert.Empty(await matcher.PlanAsync((await ModelAsync(kit, "Crate")).Id, Ct));
+    }
+
     /// <summary>Scenario "Normal map is not a colour candidate": by its name, and by its colour.</summary>
     [Fact]
     public async Task Normal_maps_are_not_colour_candidates()
