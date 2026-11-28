@@ -303,18 +303,31 @@ public class ImportStagingTests
         var folder = await PackFolderAsync(kit.Catalog.Dir);
         var ct = TestContext.Current.CancellationToken;
         await kit.CatalogAsync(new ImportRequest([folder], Depth: AiDepth.None));
-        var second = await kit.Stager.CreateSessionAsync(new ImportRequest([folder], Depth: AiDepth.None), ct);
 
-        await kit.Stager.ScanAndGroupAsync(second.Id, new NullProgress(), 6, ct);
-        await kit.Stager.ProcessAsync(second.Id, new NullProgress(), 6, ct);
+        async Task<List<Asset>> StageAsync(bool includeDuplicates)
+        {
+            var session = await kit.Stager.CreateSessionAsync(new ImportRequest([folder], Depth: AiDepth.None, IncludeDuplicates: includeDuplicates), ct);
+            await kit.Stager.ScanAndGroupAsync(session.Id, new NullProgress(), 6, ct);
+            await kit.Stager.ProcessAsync(session.Id, new NullProgress(), 6, ct);
+            await using var db = kit.Catalog.Db();
+            return await db.AllAssets.Where(a => a.ImportSessionId == session.Id).ToListAsync(ct);
+        }
 
         await using var check = kit.Catalog.Db();
-        var staged = await check.AllAssets.Where(a => a.ImportSessionId == second.Id).ToListAsync(ct);
-        Assert.Equal(3, staged.Count);
-        Assert.All(staged, a => Assert.NotNull(a.DuplicateOfAssetId));
-        Assert.All(staged, a => Assert.False(a.Included));
-        // Same content: metadata and previews are copied from the original rather than rendered again.
-        foreach (var dup in staged)
+        // Excluded duplicates are dropped by the commit, so they get no previews at all (a re-added folder of 57,000
+        // cataloged files spent hours copying them).
+        var excluded = await StageAsync(includeDuplicates: false);
+        Assert.Equal(3, excluded.Count);
+        Assert.All(excluded, a => Assert.NotNull(a.DuplicateOfAssetId));
+        Assert.All(excluded, a => Assert.False(a.Included));
+        Assert.All(excluded, a => Assert.Equal(0, a.PreviewOptionsVersion));
+        var excludedIds = excluded.Select(a => a.Id).ToList();
+        Assert.False(await check.Previews.AnyAsync(p => excludedIds.Contains(p.AssetId) && p.Kind != PreviewKind.UnityPreview, ct));
+
+        // Kept duplicates: metadata and previews are copied from the original rather than rendered again.
+        var kept = await StageAsync(includeDuplicates: true);
+        Assert.All(kept, a => Assert.True(a.Included));
+        foreach (var dup in kept)
         {
             var original = await check.Assets.SingleAsync(a => a.Id == dup.DuplicateOfAssetId, ct);
             Assert.Equal((original.Type, original.PreviewOptionsVersion), (dup.Type, dup.PreviewOptionsVersion));

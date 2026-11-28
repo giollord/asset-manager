@@ -348,12 +348,15 @@ public sealed class ImportStager(
             if (session.StagedThrough >= StageProcess + 1) return;
             var assets = db.AllAssets.Where(a => a.ImportSessionId == sessionId);
             total = await assets.CountAsync(ct);
-            todo = await assets.Where(a => a.PreviewOptionsVersion == 0).OrderBy(a => a.Id).Select(a => a.Id).ToListAsync(ct);
+            // Excluded duplicates are dropped by the commit ("already cataloged"): no previews for them. Re-adding a big
+            // folder made them most of the import, and copying each one's previews took hours on a hard drive.
+            todo = await assets.Where(a => a.PreviewOptionsVersion == 0 && a.Included).OrderBy(a => a.Id).Select(a => a.Id).ToListAsync(ct);
         }
         progress.SetStage("Generating previews", StageProcess, stageCount, total);
         if (total > todo.Count) progress.Advance(total - todo.Count);
 
         var options = await previewSettings.GetAsync(ct);
+        progress.SetCurrentItem("Reusing previews of files already in the catalog...");
         var copied = await CopyFromOriginalsAsync(todo, options.Version(), ct);
         if (copied.Count > 0)
         {
