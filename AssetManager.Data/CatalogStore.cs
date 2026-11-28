@@ -133,7 +133,10 @@ public sealed class CatalogStore : IDbContextFactory<CatalogDbContext>
             DefaultTimeout = 30,
         }.ToString();
         return new DbContextOptionsBuilder<CatalogDbContext>()
-            .UseSqlite(cs)
+            // A list in a query (ids.Contains(a.Id)) goes to SQLite as one JSON parameter, as before EF Core 10. EF 10
+            // binds each item as its own parameter, and a large import (57,000 assets) passed SQLite's limit of
+            // 32,766 with "too many SQL variables".
+            .UseSqlite(cs, o => o.UseParameterizedCollectionMode(ParameterTranslationMode.Parameter))
             .AddInterceptors(interceptors)
             .ConfigureWarnings(w => w.Ignore(CoreEventId.PossibleIncorrectRequiredNavigationWithQueryFilterInteractionWarning))
             .Options;
