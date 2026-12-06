@@ -6,10 +6,9 @@
 @inject AssetProcessor Processor
 @inject PreviewSettings PreviewSettings
 
-<PageTitle>Render diagnostics</PageTitle>
+<AppPageTitle Title="Render diagnostics" />
 
 @* Developer check of the WebView model renderer (not linked from the navigation). *@
-<MudText Typo="Typo.h5" Class="mb-4">Render diagnostics</MudText>
 <MudStack Row="true" AlignItems="AlignItems.End" Class="mb-4">
     <MudTextField @bind-Value="_path" Label="Model file" Variant="Variant.Outlined" InputId="model-path" Immediate="true" Style="min-width: 40rem" />
     <MudButton id="render" Variant="Variant.Filled" Color="Color.Primary" OnClick="RenderAsync" Disabled="_busy">Render</MudButton>

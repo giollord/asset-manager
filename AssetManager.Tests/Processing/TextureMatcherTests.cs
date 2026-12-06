@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Processing.Handlers;
 using AssetManager.Processing.Import;
 using AssetManager.Processing.Models;
@@ -64,7 +64,7 @@ public class TextureMatcherTests
     private static async Task<Asset> ModelAsync(ImportKit kit, string name)
     {
         await using var db = kit.Catalog.Db();
-        return await db.Assets.Include(a => a.Files).SingleAsync(a => a.Name == name, Ct);
+        return await db.Assets.Include(a => a.Files).SingleAsync(a => a.Name == name && a.Type == AssetType.Model3D, Ct);
     }
 
     [Fact]
@@ -83,6 +83,33 @@ public class TextureMatcherTests
         var m = Assert.Single(plan);
         Assert.Equal(("Wood", null), (m.Material, m.MissingReference));
         Assert.Equal(["Wood_Planks.png"], m.Candidates.Select(c => c.FileName)); // no shared word with Stone_Wall: no evidence
+    }
+
+    /// <summary>Spec "STL models get no texture work" (design D14); the FBX beside it is the control.</summary>
+    [Fact]
+    public async Task Stl_next_to_a_matching_texture_gets_no_texture_work()
+    {
+        var (kit, matcher, renderer, pack) = await SetUpAsync((pack, dir) =>
+        {
+            Write(dir, "Pack/Models/Crate.stl", Box(new BoxOptions { Material = "Wood" }), "stl");
+            Png(Path.Combine(pack, "Models", "Crate.png"), "#a07040");
+            Png(Path.Combine(pack, "Models", "Crate_Wood.png"), "#a07040");
+            Write(dir, "Pack/Props/Barrel.fbx", Box(new BoxOptions { Material = "Wood" }), "fbx");
+            Png(Path.Combine(pack, "Props", "Barrel.png"), "#806030");
+        });
+        await using var _ = kit;
+        var crate = await ModelAsync(kit, "Crate");
+        var barrel = await ModelAsync(kit, "Barrel");
+        Assert.Contains(barrel.Files, f => f.Role == FileRole.Companion && f.FileName == "Barrel.png"); // the same layout attaches for FBX
+
+        Assert.DoesNotContain(crate.Files, f => f.Role == FileRole.Companion);
+        await using (var db = kit.Catalog.Db()) // the texture stays an image asset of its own
+            Assert.True(await db.Assets.AnyAsync(a => a.Name == "Crate" && a.Type != AssetType.Model3D, Ct));
+        Assert.False(crate.TexturesMissing); // the flag itself: ModelHandlerTests.Models_that_cannot_show_a_texture_get_none_and_miss_none
+        Assert.Empty(await matcher.PlanAsync(crate.Id, Ct)); // nothing to plan, so nothing for the AI texture judge
+        await matcher.SuggestFromPackAsync(crate.SourceId, Ct);
+        Assert.Empty((await ModelAsync(kit, "Crate")).Model?.TextureSuggestions ?? []);
+        Assert.Empty(renderer.Requests);
     }
 
     /// <summary>Scenario "Model without texture coordinates".</summary>

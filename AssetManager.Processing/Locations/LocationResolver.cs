@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Platform;
 using AssetManager.Data;
 using AssetManager.Processing.Cache;
@@ -65,6 +65,15 @@ public sealed class LocationResolver(IVolumeService volumes, CatalogStore catalo
             known = await db.Volumes.AsNoTracking().FirstOrDefaultAsync(v => v.Id == location.VolumeId, ct);
         }
         return AvailabilityService.DescribeVolume(location.VolumeId, known);
+    }
+
+    public async Task<string?> FullPathAsync(Location location, CancellationToken ct = default)
+    {
+        if (GetOuterPath(location) is { } outer) return LocationPaths.Full(outer, location.Inner);
+        if (location.VolumeId is null || catalog.Path is null) return null;
+        await using var db = catalog.CreateDbContext();
+        var known = await db.Volumes.AsNoTracking().FirstOrDefaultAsync(v => v.Id == location.VolumeId, ct);
+        return known?.LastRoot is { Length: > 0 } root ? LocationPaths.Full(Path.Combine(root, location.Path), location.Inner) : null;
     }
 
     public async Task<ResolvedFile> ResolveAsync(AssetFile file, CancellationToken ct = default)

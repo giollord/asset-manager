@@ -11,6 +11,7 @@
 @inject MetadataEditService Edits
 @inject SourceTagService SourceTags
 @inject AssetManager.Core.Jobs.IJobQueue Jobs
+@inject AssetManager.AI.Enrichment.SourceSummaryService Summaries
 @inject DeletionService Deletion
 @inject AssetManager.Data.CatalogStore Catalog
 @inject AssetManager.Core.Platform.IShellService Shell
@@ -18,13 +19,12 @@
 @inject IDialogService Dialogs
 @inject UiActions Ui
 @inject NavigationManager Nav
+@inject IJSRuntime JS
 
-<PageTitle>Sources</PageTitle>
-
-<MudText Typo="Typo.h4" GutterBottom="true">Sources</MudText>
+<AppPageTitle Title="Sources" />
 
 <div style="display: flex; gap: 16px; align-items: flex-start">
-    <MudPaper Outlined="true" Class="pa-3" Style="width: 380px; flex-shrink: 0; max-height: calc(100vh - 140px); overflow-y: auto" id="source-list">
+    <MudPaper Outlined="true" Class="pa-3 sources-tree-pane" id="source-list">
         <MudToggleGroup T="bool" Value="Audit is not null" ValueChanged="ShowAuditAsync" Size="Size.Small" Color="Color.Primary" Class="mb-2" Style="width: 100%">
             <MudToggleItem T="bool" Value="false" id="source-tab-list">Sources</MudToggleItem>
             <MudToggleItem T="bool" Value="true" id="source-tab-audit">License audit</MudToggleItem>
@@ -39,6 +39,14 @@
                    title="Rescans the imported sources whose drives are attached and scans the library folders for new packs. Nothing changes until you act on the results.">
             Check for changes
         </MudButton>
+        @if (_unsummarized > 0)
+        {
+            @* Spec "Pack summaries after import": the pack pass for the sources without a summary, no item pass. *@
+            <MudButton Variant="Variant.Text" Size="Size.Small" StartIcon="@Icons.Material.Filled.AutoAwesome" OnClick="() => SummarizeAsync(null)" Class="mb-1" id="sources-summarize"
+                       title="@SummarizeTitle">
+                Summarize @_unsummarized.ToString("N0") source@(_unsummarized == 1 ? "" : "s") with AI
+            </MudButton>
+        }
         <MudTextField T="string" @bind-Value="_filter" Immediate="true" Placeholder="Filter sources" Adornment="Adornment.Start"
                       AdornmentIcon="@Icons.Material.Filled.Search" Margin="Margin.Dense" Variant="Variant.Outlined" Class="mb-2" />
         @if (_sources is null)
@@ -51,14 +59,30 @@
         }
         else
         {
-            @* Items select by their id; the route's id is the selected one (ids start at 1, so 0 selects none). *@
-            <MudList T="long" Dense="true" SelectedValue="@(Id ?? 0)">
-                @foreach (var s in Visible)
+            @* A tree that follows nesting (spec "Sources as a tree"). Items select by their id; the route's id is the selected
+               one (ids start at 1, so 0 selects none). The expand toggle does not select. *@
+            <MudList T="long" Dense="true" SelectedValue="@(Id ?? 0)" id="source-tree">
+                @foreach (var n in VisibleNodes)
                 {
-                    <MudListItem T="long" Value="s.Id" OnClick="() => Select(s.Id)" Class="source-row" data-id="@s.Id">
-                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
+                    var s = n.Source;
+                    var open = IsExpanded(n);
+                    <MudListItem T="long" Value="s.Id" OnClick="() => Select(s.Id)" Class="source-row" data-id="@s.Id" data-depth="@n.Depth"
+                                 Style="@($"padding-left: {n.Depth * 16}px")">
+                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="1">
+                            @if (n.HasChildren && !Filtering)
+                            {
+                                <span @onclick:stopPropagation="true">
+                                    <MudIconButton Icon="@(open ? Icons.Material.Filled.ExpandMore : Icons.Material.Filled.ChevronRight)" Size="Size.Small"
+                                                   Class="source-toggle" aria-label="@(open ? "Collapse" : "Expand")" aria-expanded="@(open ? "true" : "false")"
+                                                   OnClick="() => Toggle(s.Id)" Style="padding: 2px" />
+                                </span>
+                            }
+                            else
+                            {
+                                <span style="display: inline-block; width: 24px; flex-shrink: 0"></span>
+                            }
                             <MudIcon Icon="@KindIcon(s.Kind)" Size="Size.Small" Class="mud-text-secondary" />
-                            <MudText Typo="Typo.body2" Style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap" title="@s.Name">@s.Name</MudText>
+                            <MudText Typo="Typo.body2" Class="source-row-name" Style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap" title="@n.PathLabel">@s.Name</MudText>
                             <MudChip T="string" Size="Size.Small" Class="source-count">@s.Count.ToString("N0")</MudChip>
                         </MudStack>
                     </MudListItem>
@@ -148,6 +172,15 @@
                 {
                     <MudText Typo="Typo.subtitle2" Class="mt-3">Description</MudText>
                     <MudText Typo="Typo.body2" Class="selectable" Style="white-space: pre-wrap" id="source-description">@s.Description</MudText>
+                }
+                @if (_subtreeUnsummarized > 0)
+                {
+                    <div class="mt-3">
+                        <MudButton Size="Size.Small" Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.AutoAwesome" OnClick="() => SummarizeAsync(s.Id)" id="source-summarize"
+                                   title="@SummarizeTitle">
+                            @(_subtreeUnsummarized == 1 && s.Description is null ? "Summarize with AI" : $"Summarize {_subtreeUnsummarized:N0} source{(_subtreeUnsummarized == 1 ? "" : "s")} with AI (incl. nested)")
+                        </MudButton>
+                    </div>
                 }
 
                 @* Source tags (spec "Source tags"): every asset of the source carries them with origin "source". *@
@@ -264,9 +297,71 @@
         public string? Notes { get; set; }
     }
 
-    private IEnumerable<SourceCount> Visible => string.IsNullOrWhiteSpace(_filter)
-        ? _sources!
-        : _sources!.Where(s => s.Name.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase));
+    // ---- tree (spec "Sources as a tree", design D2) ----
+
+    private IReadOnlyList<SourceNode> _nodes = [];
+    private readonly HashSet<long> _expanded = [];
+    private long? _revealed;
+
+    private bool Filtering => !string.IsNullOrWhiteSpace(_filter);
+
+    private bool IsExpanded(SourceNode n) => Filtering || _expanded.Contains(n.Source.Id);
+
+    /// <summary>
+    /// Without a filter: top-level sources and those whose ancestors are all expanded. With a filter: the matching sources
+    /// and their ancestors, all open; branches without a match are hidden.
+    /// </summary>
+    private IEnumerable<SourceNode> VisibleNodes
+    {
+        get
+        {
+            if (!Filtering) return _nodes.Where(n => n.AncestorIds.All(_expanded.Contains));
+            var text = _filter!.Trim();
+            var keep = new HashSet<long>();
+            foreach (var n in _nodes.Where(n => n.Source.Name.Contains(text, StringComparison.OrdinalIgnoreCase)))
+            {
+                keep.Add(n.Source.Id);
+                keep.UnionWith(n.AncestorIds);
+            }
+            return _nodes.Where(n => keep.Contains(n.Source.Id));
+        }
+    }
+
+    private void Toggle(long id)
+    {
+        if (!_expanded.Remove(id)) _expanded.Add(id);
+    }
+
+    private void SetSources(IReadOnlyList<SourceCount> sources)
+    {
+        _sources = sources;
+        _nodes = SourceTree.Flatten(sources);
+    }
+
+    /// <summary>Opens the path to the selected source, once per selection, so a deep link shows it (scrolled to after render).</summary>
+    private void RevealSelected()
+    {
+        if (Id is not { } id || _revealed == id || _sources is null) return;
+        _revealed = id;
+        _expanded.UnionWith(SourceTree.AncestorIds(_sources, id));
+        _scrollToSelected = true;
+    }
+
+    private bool _scrollToSelected;
+    private IJSObjectReference? _layout;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_scrollToSelected || _sources is null) return;
+        _scrollToSelected = false;
+        try
+        {
+            _layout ??= await JS.InvokeAsync<IJSObjectReference>("import", "./_content/AssetManager.Shared/js/layout.js");
+            await _layout.InvokeVoidAsync("scrollSelectedIntoView", "#source-tree .source-row.mud-selected-item");
+        }
+        catch (JSException) { }
+        catch (JSDisconnectedException) { }
+    }
 
     private int Total => _sources?.FirstOrDefault(s => s.Id == Id)?.Count ?? _d?.OwnAssets ?? 0;
 
@@ -275,21 +370,25 @@
     protected override async Task OnInitializedAsync()
     {
         Catalog.ContentChanged += OnCatalogChanged;
-        _sources = await Stats.SourcesAsync();
+        SetSources(await Stats.SourcesAsync());
+        _unsummarized = (await Summaries.UnsummarizedAsync()).Count;
     }
 
     protected override async Task OnParametersSetAsync()
     {
         if (Audit is not null && _audit is null) _audit = await Stats.LicenseAuditAsync();
+        RevealSelected();
         if (Id == _loadedId) return;
         _loadedId = Id;
         _edit = null;
         _d = null;
         _sourceTags = [];
+        _subtreeUnsummarized = 0;
         if (Id is { } id)
         {
             _d = await SourceData.LoadAsync(id);
             await LoadSourceTagsAsync(id);
+            _subtreeUnsummarized = (await Summaries.UnsummarizedAsync(id)).Count;
             if (EditLicense && _d is not null) StartEdit();
         }
     }
@@ -383,6 +482,24 @@
 
     private void Select(long id) => Nav.NavigateTo($"sources/{id}");
 
+    // ---- pack summaries after import (spec "Pack summaries after import", design D17) ----
+
+    private int _unsummarized;
+    private int _subtreeUnsummarized;
+
+    private string SummarizeTitle => Summaries.Available
+        ? "The AI pack pass, as \"Pack summary only\" on import: a description, license and links for sources that have none, and pack tags for their assets. The individual assets are not enriched."
+        : AssetManager.AI.Enrichment.SourceSummaryService.Unavailable;
+
+    private async Task LoadSummaryCountsAsync()
+    {
+        _unsummarized = (await Summaries.UnsummarizedAsync()).Count;
+        _subtreeUnsummarized = Id is { } id ? (await Summaries.UnsummarizedAsync(id)).Count : 0;
+    }
+
+    private Task SummarizeAsync(long? rootId) =>
+        Ui.RunAsync(() => Summaries.StartAsync(rootId), "AI pack summaries queued.");
+
     public const string ChangesHref = "sources?changes=true";
 
     /// <summary>Rescans all sources and scans the library folders; the results show in the changes view.</summary>
@@ -406,7 +523,8 @@
 
     private void OnCatalogChanged() => InvokeAsync(async () =>
     {
-        _sources = await Stats.SourcesAsync();
+        SetSources(await Stats.SourcesAsync());
+        await LoadSummaryCountsAsync();
         if (Audit is not null) _audit = await Stats.LicenseAuditAsync();
         if (Id is { } id)
         {

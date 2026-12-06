@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Data.Services;
 using AssetManager.Processing.Settings;
 
@@ -71,5 +71,32 @@ public class ModelTurntableTests
         await using var c = await TestCatalog.CreateAsync();
         var id = await ModelWithViewsAsync(c, 0);
         Assert.Null(await TurntableAsync(c, id, new PreviewOptions()));
+    }
+
+    private static Task<IReadOnlyList<PreviewData>> CardRingAsync(TestCatalog c, long id, PreviewOptions o) =>
+        new PreviewQueries(c.Store).CardRingAsync(id, o.Elevations.Count, o.AzimuthsPerRing, o.PrimaryViewIndex, Ct);
+
+    /// <summary>Design D10: a card turns around the model at its primary elevation only, starting at the primary view.</summary>
+    [Fact]
+    public async Task Card_ring_is_the_primary_ring_from_the_primary_view()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        var id = await ModelWithViewsAsync(c, 24);
+
+        var ring = await CardRingAsync(c, id, new PreviewOptions()); // primary = ring 1, azimuth 1
+
+        Assert.Equal([9, 10, 11, 12, 13, 14, 15, 8], ring.Select(v => (int)v.Bytes[0]));
+    }
+
+    [Fact]
+    public async Task Card_ring_from_older_settings_is_every_view()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        var id = await ModelWithViewsAsync(c, 16);
+
+        var ring = await CardRingAsync(c, id, new PreviewOptions());
+
+        Assert.Equal(16, ring.Count);
+        Assert.Equal(16, ring.Select(v => v.Bytes[0]).Distinct().Count());
     }
 }

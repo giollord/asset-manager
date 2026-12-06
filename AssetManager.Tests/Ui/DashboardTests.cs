@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Search;
 using AssetManager.Data.Search;
 using AssetManager.Shared.Pages;
@@ -25,6 +25,7 @@ public class DashboardTests : BunitContext
 
         var page = Render<Dashboard>();
         page.WaitForAssertion(() => Assert.Contains("20", page.Find("#stat-assets").TextContent));
+        PageTitleAssert.TitleInAppBarOnly(page, "Dashboard");
 
         var failed = page.FindAll(".stat-link").Single(e => e.GetAttribute("data-label") == "Failed enrichment");
         Assert.Contains("14", failed.TextContent);

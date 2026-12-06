@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Settings;
 using AssetManager.Data;
 using AssetManager.Data.Services;
@@ -68,6 +68,7 @@ public class CatalogBackupTests
         await stop.CancelAsync();
         await writer;
 
+        Assert.Equal("snapshot", backups.LastCopyMethod); // the fast path, while another connection writes
         Assert.False(backup.Manual);
         Assert.Matches(@"^catalog-\d{8}-\d{6}-auto\.amdb$", backup.FileName);
         Assert.Equal("ok", await Task.Run(async () =>
@@ -91,6 +92,143 @@ public class CatalogBackupTests
         await using (var db = opened.CreateDbContext())
             Assert.Equal(1, await db.Assets.CountAsync(Ct));
         SqliteConnection.ClearAllPools();
+    }
+
+    private static async Task AddPreviewsAsync(TestCatalog c, int count, int bytes)
+    {
+        await using var db = c.Db();
+        var asset = await db.Assets.FirstAsync(Ct);
+        for (var i = 0; i < count; i++)
+            db.Previews.Add(new PreviewBlob { AssetId = asset.Id, Kind = PreviewKind.ModelView, Index = 1000 + i, Mime = "image/png", Bytes = new byte[bytes] });
+        await db.SaveChangesAsync(Ct);
+    }
+
+    private static async Task<string> IntegrityAsync(string file)
+    {
+        await using var conn = new SqliteConnection($"Data Source={file};Mode=ReadOnly;Pooling=False");
+        await conn.OpenAsync(Ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA integrity_check;";
+        return (string)(await cmd.ExecuteScalarAsync(Ct))!;
+    }
+
+    /// <summary>
+    /// Design D4 fallback: a reader holding an old snapshot keeps the WAL from being emptied, so the stepped online backup
+    /// runs; it still makes a consistent copy and reports progress.
+    /// </summary>
+    [Fact]
+    public async Task Stepped_backup_when_the_wal_cannot_be_emptied()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        await TestData.SourceAsync(c, 1);
+        await AddPreviewsAsync(c, 20, 128 * 1024);
+        var settings = new JsonAppSettingsStore(Path.Combine(c.Dir.Path, "settings.json"));
+        settings.Update(s => s.BackupFolder = Path.Combine(c.Dir.Path, "backups"));
+        var backups = new CatalogBackupService(c.Store, settings) { FreeSpace = _ => long.MaxValue, SnapshotAttempts = 2 };
+        // An open read transaction on a snapshot that has WAL frames: TRUNCATE cannot reset the WAL while it lasts.
+        await using var old = new SqliteConnection($"Data Source={c.Path};Pooling=False");
+        await old.OpenAsync(Ct);
+        await using (var begin = old.CreateCommand())
+        {
+            begin.CommandText = "BEGIN; SELECT COUNT(*) FROM Previews;";
+            await begin.ExecuteScalarAsync(Ct);
+        }
+        await TestData.SourceAsync(c, 1); // a frame after that snapshot
+        var seen = new List<(long Done, long Total)>();
+
+        var backup = await backups.BackupAsync(manual: true, Ct, (d, t) => seen.Add((d, t)));
+
+        Assert.Equal("stepped", backups.LastCopyMethod);
+        Assert.Equal("ok", await IntegrityAsync(backup.Path));
+        Assert.Equal(2, await ScalarAsync(backup.Path, "SELECT COUNT(*) FROM Sources"));
+        Assert.NotEmpty(seen);
+        Assert.Equal(seen[^1].Total, seen[^1].Done);
+        await using (var end = old.CreateCommand()) { end.CommandText = "COMMIT;"; await end.ExecuteNonQueryAsync(Ct); }
+        SqliteConnection.ClearAllPools();
+    }
+
+    /// <summary>Spec "Backup progress and speed": bytes copied out of the total, growing to the total.</summary>
+    [Fact]
+    public async Task Snapshot_copy_reports_bytes()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        await TestData.SourceAsync(c, 1);
+        await AddPreviewsAsync(c, 24, 256 * 1024);
+        var settings = new JsonAppSettingsStore(Path.Combine(c.Dir.Path, "settings.json"));
+        settings.Update(s => s.BackupFolder = Path.Combine(c.Dir.Path, "backups"));
+        var backups = new CatalogBackupService(c.Store, settings) { FreeSpace = _ => long.MaxValue, CopyChunkBytes = 1 << 20 };
+        var seen = new List<(long Done, long Total)>();
+
+        var backup = await backups.BackupAsync(manual: false, Ct, (d, t) => seen.Add((d, t)));
+
+        Assert.Equal("snapshot", backups.LastCopyMethod);
+        Assert.True(seen.Count >= 6, $"{seen.Count} progress reports");
+        Assert.True(seen.Zip(seen.Skip(1)).All(p => p.First.Done <= p.Second.Done));
+        Assert.Equal(seen[^1].Total, seen[^1].Done);
+        Assert.True(seen[^1].Total >= 24 * 256 * 1024);
+        Assert.Equal("ok", await IntegrityAsync(backup.Path));
+        Assert.Equal(24, await ScalarAsync(backup.Path, "SELECT COUNT(*) FROM Previews"));
+        Assert.False(File.Exists(backup.Path + "-wal")); // one self-contained file
+    }
+
+    /// <summary>Spec "Cancelling a backup": stops quickly and leaves no backup or temporary file.</summary>
+    [Theory]
+    [InlineData(10)] // snapshot copy
+    [InlineData(0)]  // stepped backup
+    public async Task Cancelling_leaves_nothing_behind(int snapshotAttempts)
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        await TestData.SourceAsync(c, 1);
+        await AddPreviewsAsync(c, 64, 256 * 1024);
+        var settings = new JsonAppSettingsStore(Path.Combine(c.Dir.Path, "settings.json"));
+        settings.Update(s => s.BackupFolder = Path.Combine(c.Dir.Path, "backups"));
+        var backups = new CatalogBackupService(c.Store, settings)
+        {
+            FreeSpace = _ => long.MaxValue, SnapshotAttempts = snapshotAttempts, CopyChunkBytes = 64 * 1024,
+        };
+        var older = await backups.BackupAsync(manual: true, Ct);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var cancelledAt = (System.Diagnostics.Stopwatch?)null;
+
+        var run = backups.BackupAsync(manual: false, cts.Token, (done, total) =>
+        {
+            if (cancelledAt is null && done > total / 4)
+            {
+                cancelledAt = System.Diagnostics.Stopwatch.StartNew();
+                cts.Cancel();
+            }
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.NotNull(cancelledAt);
+        Assert.True(cancelledAt!.Elapsed < TimeSpan.FromSeconds(2), $"stopped after {cancelledAt.Elapsed}");
+        Assert.Equal([older.Path], Directory.GetFiles(backups.Folder)); // the older backup stays, nothing new is left
+    }
+
+    /// <summary>Spec "Leftover temporary files removed".</summary>
+    [Fact]
+    public async Task Leftover_temporary_files_are_removed_and_not_listed()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        var (backups, _) = Create(c, () => new DateTime(2026, 12, 6, 14, 0, 0));
+        Directory.CreateDirectory(backups.Folder);
+        var leftovers = new[] { "catalog-20261206-134912-auto.amdb.tmp", "catalog-20261206-134912-auto.amdb.tmp-journal" }
+            .Select(n => Path.Combine(backups.Folder, n)).ToList();
+        foreach (var f in leftovers) await File.WriteAllBytesAsync(f, new byte[100], Ct);
+        var foreign = Path.Combine(backups.Folder, "other-20261206-134912-auto.amdb.tmp"); // another catalog's: not ours to delete
+        await File.WriteAllBytesAsync(foreign, new byte[100], Ct);
+
+        Assert.Empty(backups.List());
+        await backups.CleanUpLeftoversAsync(Ct);
+
+        Assert.All(leftovers, f => Assert.False(File.Exists(f)));
+        Assert.True(File.Exists(foreign));
+
+        // Before each backup too.
+        await File.WriteAllBytesAsync(leftovers[0], new byte[100], Ct);
+        await backups.BackupAsync(manual: true, Ct);
+        Assert.False(File.Exists(leftovers[0]));
+        Assert.Single(backups.List());
     }
 
     [Fact]

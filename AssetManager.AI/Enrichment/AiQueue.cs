@@ -1,19 +1,24 @@
-using AssetManager.AI.Runtime;
+﻿using AssetManager.AI.Runtime;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
 using AssetManager.Data;
+using AssetManager.Processing.Jobs;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
 
 namespace AssetManager.AI.Enrichment;
 
-/// <summary>Numbers for the AI queue panel.</summary>
-public sealed record AiQueueStatus(int Pending, bool Paused, double ItemsPerMinute, TimeSpan? TimeToDrain, int Completed, int Failed);
+/// <summary>Numbers for the AI queue panel (design D7).</summary>
+/// <param name="Pending">The AI jobs' remaining items plus <paramref name="WithoutJob"/>.</param>
+/// <param name="Completed">Enriched by the AI jobs of the current run, including before a restart.</param>
+/// <param name="Failed">Failed in the AI jobs of the current run.</param>
+/// <param name="WithoutJob">Pending assets that no pending or running AI job will process.</param>
+public sealed record AiQueueStatus(int Pending, bool Paused, double ItemsPerMinute, TimeSpan? TimeToDrain, int Completed, int Failed, int WithoutJob = 0);
 
 /// <summary>
 /// AI queue control (design D8): a pause gate every AI request waits on (<see cref="GatedChatClient"/>), the rate of
-/// enriched items over the last 5 minutes, the pending count (assets waiting for enrichment), time to drain, the
-/// completed/failed counts of the current run, and cancel.
+/// enriched items over the last 5 minutes, and cancel. The pending, completed and failed numbers come from the AI jobs'
+/// persisted progress, so they agree with the Jobs page and survive a restart (design D7 of usability-and-3d-fixes).
 /// </summary>
 public sealed class AiQueue(CatalogStore catalog, AiRuntime runtime, IJobQueue jobs, IProgressHub hub, TimeProvider? time = null)
 {
@@ -24,8 +29,6 @@ public sealed class AiQueue(CatalogStore catalog, AiRuntime runtime, IJobQueue j
     private readonly Lock _lock = new();
     private readonly Queue<DateTimeOffset> _recent = new();
     private TaskCompletionSource _resumed = Completed();
-    private int _completed;
-    private int _failed;
     private DateTimeOffset? _runStarted;
 
     public event Action? Changed;
@@ -75,19 +78,17 @@ public sealed class AiQueue(CatalogStore catalog, AiRuntime runtime, IJobQueue j
         {
             var now = _time.GetUtcNow();
             _runStarted ??= now;
-            if (success) _completed++; else _failed++;
             _recent.Enqueue(now);
             Trim(now);
         }
         Changed?.Invoke();
     }
 
-    /// <summary>Starts a new run: resets the completed/failed counts and the rate.</summary>
+    /// <summary>Starts measuring the rate again.</summary>
     public void ResetRun()
     {
         lock (_lock)
         {
-            _completed = _failed = 0;
             _recent.Clear();
             _runStarted = null;
         }
@@ -116,14 +117,116 @@ public sealed class AiQueue(CatalogStore catalog, AiRuntime runtime, IJobQueue j
         return await db.AllAssets.CountAsync(a => a.AiStatus == AiStatus.Pending, ct);
     }
 
+    /// <summary>The AI item stage of an import job (<see cref="Import.ImportEnricher.ItemPassAsync"/>).</summary>
+    public const string ItemStage = "AI item pass";
+
     public async Task<AiQueueStatus> StatusAsync(CancellationToken ct = default)
     {
-        var pending = await PendingCountAsync(ct);
+        await using var db = catalog.CreateDbContext();
+        var pendingIds = (await db.AllAssets.Where(a => a.AiStatus == AiStatus.Pending).Select(a => a.Id).ToListAsync(ct)).ToHashSet();
+        // The newest jobs that enrich assets: the active ones and the finished ones of the current run.
+        var recent = (await db.Jobs.AsNoTracking().Where(j => j.Type == JobTypes.Enrich || j.Type == Import.ImportJob.JobType)
+                .OrderByDescending(j => j.Id).Take(200).ToListAsync(ct))
+            .Select(j => (Row: j, Live: hub.Get(j.Id) ?? JobSnapshot.Of(j))).ToList();
+
+        var covered = new HashSet<long>();
+        long remaining = 0;
+        foreach (var (row, live) in recent.Where(j => j.Live.IsActive))
+        {
+            var mine = await CoverageAsync(db, row, pendingIds, ct);
+            covered.UnionWith(mine);
+            // A job in its AI stage knows what it has left; a queued one (or one still staging files) will process its pending assets.
+            remaining += live.State == JobState.Running && live.Stage == ItemStage && live.Total > 0
+                ? Math.Max(0, live.Total - live.Done)
+                : mine.Count;
+        }
+        var withoutJob = pendingIds.Count(id => !covered.Contains(id));
+
+        long completed = 0, failed = 0;
+        foreach (var live in CurrentRun(recent.Select(j => j.Live).Where(j => j.Type == JobTypes.Enrich || j.Stage == ItemStage)))
+        {
+            // Failed items count as done for the job (it moved past them), not as completed for the queue.
+            var errors = live.Type == JobTypes.Enrich ? live.Errors : 0;
+            completed += Math.Max(0, live.Done - errors);
+            failed += errors;
+        }
+
+        var pending = (int)Math.Min(int.MaxValue, remaining + withoutJob);
         var rate = ItemsPerMinute;
-        int completed, failed;
-        lock (_lock) (completed, failed) = (_completed, _failed);
         TimeSpan? drain = pending == 0 ? TimeSpan.Zero : rate > 0 ? TimeSpan.FromMinutes(pending / rate) : null;
-        return new AiQueueStatus(pending, IsPaused, rate, drain, completed, failed);
+        return new AiQueueStatus(pending, IsPaused, rate, drain, (int)completed, (int)failed, withoutJob);
+    }
+
+    /// <summary>The pending assets an active job will process: its asset ids, or the assets of its import's sources.</summary>
+    private static async Task<HashSet<long>> CoverageAsync(CatalogDbContext db, Job job, HashSet<long> pendingIds, CancellationToken ct)
+    {
+        if (job.Type == JobTypes.Enrich)
+        {
+            var context = new JobContext(job, NoProgress.Instance);
+            var ids = context.Payload<Processing.Import.EnrichPayload>().AssetIds;
+            return ids.Where(id => pendingIds.Contains(id) && context.Includes(id.ToString())).ToHashSet();
+        }
+        var sessionId = new JobContext(job, NoProgress.Instance).Payload<Import.ImportPayload>().SessionId;
+        var sources = await Import.ImportEnricher.SessionSourceIdsAsync(db, sessionId, ct);
+        return (await db.AllAssets.Where(a => sources.Contains(a.SourceId) && a.AiStatus == AiStatus.Pending).Select(a => a.Id).ToListAsync(ct)).ToHashSet();
+    }
+
+    /// <summary>
+    /// The jobs of the current run, newest first: the newest job and every earlier one that was still running (or ended
+    /// less than a minute before) when a later one of the run started.
+    /// </summary>
+    private static IEnumerable<JobSnapshot> CurrentRun(IEnumerable<JobSnapshot> newestFirst)
+    {
+        DateTime? runStart = null;
+        foreach (var job in newestFirst)
+        {
+            if (job.StartedAt is not { } started) { if (job.IsActive) yield return job; continue; } // queued: nothing done yet
+            if (runStart is { } start && !job.IsActive && job.FinishedAt is { } end && end < start - TimeSpan.FromMinutes(1)) yield break;
+            runStart = runStart is { } s ? (started < s ? started : s) : started;
+            yield return job;
+        }
+    }
+
+    /// <summary>The pending assets of <see cref="StatusAsync"/> that no AI job covers ("waiting without a job").</summary>
+    public async Task<List<long>> WithoutJobAsync(CancellationToken ct = default)
+    {
+        await using var db = catalog.CreateDbContext();
+        var pendingIds = (await db.AllAssets.Where(a => a.AiStatus == AiStatus.Pending).OrderBy(a => a.Id).Select(a => a.Id).ToListAsync(ct));
+        var set = pendingIds.ToHashSet();
+        var covered = new HashSet<long>();
+        foreach (var job in await db.Jobs.AsNoTracking()
+                     .Where(j => (j.Type == JobTypes.Enrich || j.Type == Import.ImportJob.JobType) && (j.State == JobState.Pending || j.State == JobState.Running))
+                     .ToListAsync(ct))
+            covered.UnionWith(await CoverageAsync(db, job, set, ct));
+        return pendingIds.Where(id => !covered.Contains(id)).ToList();
+    }
+
+    /// <summary>"Clear": the pending assets no AI job covers become "not enriched".</summary>
+    public async Task<int> ClearWithoutJobAsync(CancellationToken ct = default)
+    {
+        var ids = await WithoutJobAsync(ct);
+        var n = 0;
+        await using (var db = catalog.CreateDbContext())
+            foreach (var chunk in ids.Chunk(500))
+                n += await db.AllAssets.Where(a => chunk.Contains(a.Id) && a.AiStatus == AiStatus.Pending)
+                    .ExecuteUpdateAsync(u => u.SetProperty(a => a.AiStatus, AiStatus.NotEnriched), ct);
+        catalog.NotifyContentChanged();
+        Changed?.Invoke();
+        return n;
+    }
+
+    private sealed class NoProgress : IJobProgress
+    {
+        public static readonly NoProgress Instance = new();
+        public void SetStage(string name, int index, int count, long total = 0) { }
+        public void SetTotal(long total) { }
+        public void Advance(long count = 1, string? currentItem = null) { }
+        public void SetCurrentItem(string? item) { }
+        public void Warn(string itemRef, string? itemName, string reason) { }
+        public void Fail(string itemRef, string? itemName, string reason) { }
+        public void SetContainer(string? container) { }
+        public void SetCount(string label, long value) { }
+        public void SetSummary(object summary) { }
     }
 
     /// <summary>Cancels running and queued AI jobs and takes the waiting assets out of the queue ("not enriched").</summary>

@@ -27,6 +27,18 @@ async function readStream(ref) {
     return ref ? await ref.arrayBuffer() : null;
 }
 
+/** A texture from streamed image bytes, set up like the GLB's own (glTF UVs, sRGB colour unless a normal map). */
+async function streamTexture(stream, mime, slot) {
+    const bytes = await readStream(stream);
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }), { imageOrientation: 'from-image', premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    const tex = new THREE.Texture(bitmap);
+    tex.flipY = false; // glTF UV convention
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = slot === 'normalMap' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+}
+
 /** Loads the GLB and applies the streamed textures by material name; materials with missing textures turn neutral. */
 async function loadModel(glbRef, textures, neutralMaterials) {
     const buffer = await readStream(glbRef);
@@ -38,16 +50,7 @@ async function loadModel(glbRef, textures, neutralMaterials) {
     model.animations = gltf.animations ?? [];
 
     const byKey = new Map();
-    for (const t of textures ?? []) {
-        const bytes = await readStream(t.stream);
-        const bitmap = await createImageBitmap(new Blob([bytes], { type: t.mime }), { imageOrientation: 'from-image', premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-        const tex = new THREE.Texture(bitmap);
-        tex.flipY = false; // glTF UV convention
-        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-        tex.colorSpace = t.slot === 'normalMap' ? THREE.NoColorSpace : THREE.SRGBColorSpace;
-        tex.needsUpdate = true;
-        byKey.set(`${t.material}|${t.slot}`, tex);
-    }
+    for (const t of textures ?? []) byKey.set(`${t.material}|${t.slot}`, await streamTexture(t.stream, t.mime, t.slot));
     const neutral = new Set(neutralMaterials ?? []);
 
     model.traverse(o => {
@@ -55,6 +58,8 @@ async function loadModel(glbRef, textures, neutralMaterials) {
         const mats = Array.isArray(o.material) ? o.material : [o.material];
         for (const m of mats) {
             if (!m) continue;
+            // The file's own colour, before a texture or the neutral grey replaces it (the viewer's "Colours" mode).
+            if (m.color && !m.userData.baseColor) m.userData.baseColor = m.color.clone();
             const map = byKey.get(`${m.name}|map`);
             if (map) { m.map = map; if (m.color) m.color.set(0xffffff); }
             else if (neutral.has(m.name)) { m.map = null; if (m.color) m.color.set(NEUTRAL); }
@@ -62,7 +67,7 @@ async function loadModel(glbRef, textures, neutralMaterials) {
             if (normal) m.normalMap = normal;
             const emissive = byKey.get(`${m.name}|emissiveMap`);
             if (emissive) { m.emissiveMap = emissive; if (m.emissive) m.emissive.set(0xffffff); }
-            m.side = THREE.DoubleSide;
+            // The side comes from the file (glTF doubleSided): single-sided faces do not show their back (design D8).
             m.needsUpdate = true;
         }
         if (o.isSkinnedMesh) o.frustumCulled = false; // its bounding sphere is the rest pose, not the animated one
@@ -294,6 +299,93 @@ export async function renderProbe(glbRef, textures, request) {
 }
 
 /** Interactive viewer for the asset details ("open original" preview). Returns a handle with dispose(). */
+// --- Viewer view modes (spec model-viewer "Geometry/Colour/Face side view mode", design D11) ---
+
+const GRAY = new THREE.MeshStandardMaterial({ color: 0x9e9e9e, roughness: 0.85, metalness: 0 });
+
+/** Back faces as an 8 px magenta/black checker in screen space, so flipped faces stand out from any angle. */
+function checkerMaterial() {
+    const m = new THREE.MeshBasicMaterial({ side: THREE.BackSide });
+    m.onBeforeCompile = shader => {
+        shader.fragmentShader = shader.fragmentShader.replace('#include <dithering_fragment>', `#include <dithering_fragment>
+            float checker = mod(floor(gl_FragCoord.x / 8.0) + floor(gl_FragCoord.y / 8.0), 2.0);
+            gl_FragColor = vec4(mix(vec3(1.0, 0.0, 1.0), vec3(0.0), checker), 1.0);`);
+    };
+    m.customProgramCacheKey = () => 'back-checker';
+    return m;
+}
+
+/** The theme's text colour: it contrasts with the viewer's background in the light and the dark theme. */
+function wireColor(container) {
+    const css = getComputedStyle(container).getPropertyValue('--mud-palette-text-primary').trim();
+    const color = new THREE.Color(0x202020);
+    const rgb = css.match(/rgba?\(([^)]+)\)/);
+    if (rgb) {
+        const [r, g, b] = rgb[1].split(',').map(v => parseFloat(v));
+        color.setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+    } else if (css) {
+        try { color.setStyle(css); } catch { /* keep the default */ }
+    }
+    return color;
+}
+
+/** A mesh drawn with the same geometry (and skeleton) as `mesh`, for an overlay. */
+function twin(mesh, material) {
+    const copy = mesh.isSkinnedMesh ? new THREE.SkinnedMesh(mesh.geometry, material) : new THREE.Mesh(mesh.geometry, material);
+    if (mesh.isSkinnedMesh) copy.bind(mesh.skeleton, mesh.bindMatrix);
+    copy.userData.viewOverlay = true;
+    copy.frustumCulled = mesh.frustumCulled;
+    return copy;
+}
+
+/** Replaces each mesh's materials for the mode; the file's materials are kept in userData.base and reused. */
+export function applyViewMode(model, mode, lineColor) {
+    const geometry = mode?.geometry ?? 'Shaded', color = mode?.color ?? 'Textured', faces = mode?.faces ?? 'Both';
+    const meshes = [];
+    model.traverse(o => { if (o.isMesh && !o.userData.viewOverlay) meshes.push(o); });
+    const clones = new Map();
+    const surface = base => {
+        if (color === 'Gray') return GRAY;
+        const key = base.uuid;
+        let m = clones.get(key);
+        if (!m) {
+            m = base.clone();
+            if (color === 'Colors') {
+                m.map = null;
+                if (m.color && base.userData.baseColor) m.color.copy(base.userData.baseColor);
+            }
+            clones.set(key, m);
+        }
+        return m;
+    };
+    const side = faces === 'Both' ? THREE.DoubleSide : THREE.FrontSide;
+    const lines = new THREE.MeshBasicMaterial({ color: lineColor, wireframe: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    const checker = faces === 'FrontWithBackChecker' && geometry !== 'Wireframe' ? checkerMaterial() : null;
+    for (const mesh of meshes) {
+        mesh.userData.base ??= mesh.material;
+        for (const child of [...mesh.children]) {
+            if (!child.userData.viewOverlay) continue;
+            mesh.remove(child);
+            if (child.material !== lines) child.material.dispose?.();
+        }
+        const bases = Array.isArray(mesh.userData.base) ? mesh.userData.base : [mesh.userData.base];
+        if (geometry === 'Wireframe') {
+            mesh.material = Array.isArray(mesh.userData.base) ? bases.map(() => lines) : lines;
+            continue;
+        }
+        const made = bases.map(b => {
+            const m = surface(b);
+            if (m !== GRAY) { m.side = side; m.needsUpdate = true; }
+            return m;
+        });
+        mesh.material = Array.isArray(mesh.userData.base) ? made : made[0];
+        if (color === 'Gray') GRAY.side = side;
+        if (geometry === 'ShadedWireframe') mesh.add(twin(mesh, lines));
+        if (checker) mesh.add(twin(mesh, checker));
+    }
+    GRAY.needsUpdate = true;
+}
+
 export async function createViewer(container, glbRef, textures, request) {
     const model = await loadModel(glbRef, textures, request.neutralMaterials);
     const sticks = addSticks(model);
@@ -302,6 +394,8 @@ export async function createViewer(container, glbRef, textures, request) {
     mixer?.clipAction(model.animations[0]).play();
     const clock = new THREE.Clock();
     const { scene, camera, radius } = stage(model, request.orientation);
+    let viewMode = request.viewMode;
+    applyViewMode(model, viewMode, wireColor(container));
     const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
     renderer.setClearColor(0x000000, 0);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -309,6 +403,9 @@ export async function createViewer(container, glbRef, textures, request) {
     container.replaceChildren(renderer.domElement);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
+    // The axes indicator turns with the camera (design D11); null when this viewer goes away.
+    const announce = q => container.dispatchEvent(new CustomEvent('viewer-camera', { bubbles: true, detail: q }));
+    controls.addEventListener('change', () => announce(camera.quaternion.toArray()));
     let frame = 0, disposed = false;
     const resize = () => {
         const w = container.clientWidth || 400, h = container.clientHeight || 400;
@@ -318,6 +415,7 @@ export async function createViewer(container, glbRef, textures, request) {
     };
     place(camera, radius, 20, 45, (container.clientWidth || 1) / (container.clientHeight || 1));
     resize();
+    announce(camera.quaternion.toArray());
     const observer = new ResizeObserver(resize);
     observer.observe(container);
     const loop = () => {
@@ -343,7 +441,42 @@ export async function createViewer(container, glbRef, textures, request) {
             centered.position.copy(sphere.center).negate();
             centered.updateMatrixWorld(true);
         },
+        /** Spec "View modes": geometry Shaded|ShadedWireframe|Wireframe, color Textured|Colors|Gray, faces Both|Front|FrontWithBackChecker. */
+        setViewMode(mode) {
+            viewMode = mode;
+            applyViewMode(model, mode, wireColor(container));
+        },
+        /**
+         * Shows another base-colour texture (an atlas variant, design D12) on the named materials, or on every textured
+         * material when none are named; the current view mode is applied again over the changed materials.
+         */
+        async setTexture(materials, stream, mime) {
+            const tex = await streamTexture(stream, mime, 'map');
+            const names = new Set(materials ?? []);
+            const replaced = new Set();
+            model.traverse(o => {
+                if (!o.isMesh) return;
+                const base = o.userData.base ?? o.material;
+                for (const m of Array.isArray(base) ? base : [base]) {
+                    if (!m || (names.size > 0 ? !names.has(m.name) : !m.map)) continue;
+                    if (m.map && m.map !== tex) replaced.add(m.map);
+                    m.map = tex;
+                    if (m.color) m.color.set(0xffffff);
+                    m.needsUpdate = true;
+                }
+            });
+            for (const old of replaced) old.dispose();
+            applyViewMode(model, viewMode, wireColor(container));
+        },
+        /** The camera's rotation, for the axes indicator (design D11). */
+        cameraQuaternion() {
+            return camera.quaternion.toArray();
+        },
+        onCameraChange(callback) {
+            controls.addEventListener('change', () => callback(camera.quaternion.toArray()));
+        },
         dispose() {
+            announce(null);
             disposed = true;
             cancelAnimationFrame(frame);
             mixer?.stopAllAction();

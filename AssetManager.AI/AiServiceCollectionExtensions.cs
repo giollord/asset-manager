@@ -41,9 +41,11 @@ public static class AiServiceCollectionExtensions
         services.AddSingleton<Core.Jobs.IJobHandler, Import.ImportCommitJob>();
         services.AddSingleton<Core.Jobs.IJobHandler, Import.EnrichAssetsJob>();
         services.AddSingleton<Core.Jobs.IJobHandler, Import.ConsensusJob>();
+        services.AddSingleton<Core.Jobs.IJobHandler, Import.SummarizeSourcesJob>();
         services.AddSingleton<Core.Jobs.IJobHandler, Enrichment.DescribeCollectionJob>();
         services.TryAddSingleton<Import.ImportResultsService>();
         services.TryAddSingleton<Enrichment.ReenrichService>();
+        services.TryAddSingleton<Enrichment.SourceSummaryService>();
         return services;
     }
 }

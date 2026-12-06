@@ -1,4 +1,4 @@
-using AssetManager.AI.Runtime;
+﻿using AssetManager.AI.Runtime;
 using AssetManager.Core;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
@@ -37,6 +37,8 @@ public sealed class ImportJob(CatalogStore catalog, ImportStager stager, ImportE
 
         if (await StateAsync(id, ct) is ImportSessionState.Scanning)
         {
+            await WaitForEarlierImportsAsync(context.Job.Id, id, p, ct);
+            if (await StateAsync(id, ct) is ImportSessionState.Cancelled) return;
             await stager.ScanAndGroupAsync(id, p, StageCount, ct);
             await stager.ProcessAsync(id, p, StageCount, ct);
         }
@@ -62,6 +64,37 @@ public sealed class ImportJob(CatalogStore catalog, ImportStager stager, ImportE
         }
     }
 
+    /// <summary>How often a queued import checks whether the earlier ones are in the catalog. Tests shorten it.</summary>
+    public TimeSpan WaitPollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>
+    /// Queued imports reach the catalog in order (spec "Queued imports reach the catalog in order", design D18): waits while
+    /// an import queued earlier (a lower job id) is still before its commit and its job is pending or running.
+    /// </summary>
+    private async Task WaitForEarlierImportsAsync(long jobId, long sessionId, IJobProgress p, CancellationToken ct)
+    {
+        var shown = false;
+        while (true)
+        {
+            await using (var db = catalog.CreateDbContext())
+            {
+                var active = db.Jobs.Where(j => j.State == JobState.Pending || j.State == JobState.Running).Select(j => (long?)j.Id);
+                var earlier = await db.ImportSessions.AnyAsync(s => s.Id != sessionId && s.JobId < jobId && active.Contains(s.JobId)
+                    && (s.State == ImportSessionState.Scanning || s.State == ImportSessionState.Ready || s.State == ImportSessionState.Committing), ct);
+                if (!earlier) return;
+            }
+            if (!shown)
+            {
+                p.SetStage(StageNames[0], 0, StageCount);
+                p.SetCurrentItem(WaitingText);
+                shown = true;
+            }
+            await Task.Delay(WaitPollInterval, ct);
+        }
+    }
+
+    public const string WaitingText = "Waiting for the earlier import to reach the catalog";
+
     private async Task<ImportSessionState> StateAsync(long id, CancellationToken ct)
     {
         await using var db = catalog.CreateDbContext();
@@ -70,7 +103,7 @@ public sealed class ImportJob(CatalogStore catalog, ImportStager stager, ImportE
 }
 
 /// <summary>AI enrichment of selected assets ("ai.enrich"): re-enrichment after a re-import and AI corrections.</summary>
-public sealed class EnrichAssetsJob(ImportEnricher enricher, ILogger<EnrichAssetsJob>? logger = null) : IJobHandler
+public sealed class EnrichAssetsJob(ImportEnricher enricher, CatalogStore catalog, ILogger<EnrichAssetsJob>? logger = null) : IJobHandler
 {
     public string Type => JobTypes.Enrich;
 
@@ -80,6 +113,14 @@ public sealed class EnrichAssetsJob(ImportEnricher enricher, ILogger<EnrichAsset
     {
         var payload = context.Payload<EnrichPayload>();
         var ids = payload.AssetIds.Where(id => context.Includes(id.ToString())).ToList();
+        if (context.OnlyItems is not null)
+        {
+            // "Retry failed": the failed assets go back into the queue (the job processes what is pending, design D6).
+            await using var db = catalog.CreateDbContext();
+            foreach (var chunk in ids.Chunk(500))
+                await db.AllAssets.Where(a => chunk.Contains(a.Id) && a.AiStatus == AiStatus.Failed)
+                    .ExecuteUpdateAsync(u => u.SetProperty(a => a.AiStatus, AiStatus.Pending), ct);
+        }
         using (var timings = AiTimings.Collect())
         {
             await enricher.EnrichSelectionAsync(ids, payload.Instruction, payload.Correction, context.Progress, ct);
@@ -108,20 +149,35 @@ public sealed class ConsensusJob(ImportEnricher enricher) : IJobHandler
     }
 }
 
+/// <summary>
+/// Pack summaries after import (<see cref="JobType"/>, spec "Pack summaries after import", design D17): the AI pack pass
+/// for chosen sources that have no description yet, without the item pass.
+/// </summary>
+public sealed class SummarizeSourcesJob(ImportEnricher enricher) : IJobHandler
+{
+    public const string JobType = "ai.summarize-sources";
+
+    public string Type => JobType;
+
+    public JobPool Pool => JobPool.Ai;
+
+    public async Task RunAsync(JobContext context, CancellationToken ct)
+    {
+        var ids = context.Payload<SourcesPayload>().SourceIds.Where(id => context.Includes($"source:{id}")).ToList();
+        // "Retry failed" needs nothing more: a failed source kept no description, so the pass picks it up again.
+        await enricher.SummarizeSourcesAsync(ids, context.Progress, ct);
+        context.Progress.SetSummary(new { sources = ids.Count });
+    }
+}
+
 /// <summary>Starts, resumes, cancels and dismisses imports; what the import wizard calls.</summary>
 public sealed class ImportService(CatalogStore catalog, ImportStager stager, IJobQueue jobs)
 {
-    /// <summary>Starts an import; the results of earlier imports are dismissed (spec "Import results").</summary>
+    /// <summary>Starts an import; it waits in the queue until the earlier imports are in the catalog (design D18).</summary>
     public async Task<ImportSession> StartAsync(ImportRequest request, CancellationToken ct = default)
     {
         if (request.Inputs.Count == 0) throw new ArgumentException("Nothing to import.", nameof(request));
         var session = await stager.CreateSessionAsync(request, ct);
-        await using (var db = catalog.CreateDbContext())
-        {
-            var earlier = await db.ImportSessions.Where(s => s.Id != session.Id && s.State == ImportSessionState.Committed && !s.ResultsDismissed)
-                .Select(s => s.Id).ToListAsync(ct);
-            foreach (var id in earlier) await DismissAsync(id, ct);
-        }
         var title = request.Inputs.Count == 1 ? $"Import {Path.GetFileName(request.Inputs[0].TrimEnd('\\', '/'))}" : $"Import {request.Inputs.Count} items";
         session.JobId = await jobs.EnqueueAsync(ImportJob.JobType, title, new ImportPayload(session.Id), ct: ct);
         await using var db2 = catalog.CreateDbContext();
@@ -176,6 +232,19 @@ public sealed class ImportService(CatalogStore catalog, ImportStager stager, IJo
         return discard;
     }
 
+    /// <summary>"Dismiss finished": dismisses the committed imports whose job is done (design D18).</summary>
+    public async Task DismissFinishedAsync(CancellationToken ct = default)
+    {
+        List<long> ids;
+        await using (var db = catalog.CreateDbContext())
+        {
+            var active = db.Jobs.Where(j => j.State == JobState.Pending || j.State == JobState.Running).Select(j => (long?)j.Id);
+            ids = await db.ImportSessions.Where(s => s.State == ImportSessionState.Committed && !s.ResultsDismissed && !active.Contains(s.JobId))
+                .Select(s => s.Id).ToListAsync(ct);
+        }
+        foreach (var id in ids) await DismissAsync(id, ct);
+    }
+
     /// <summary>Hides the import results (spec "Import results") and drops the skipped-items list they showed.</summary>
     public async Task DismissAsync(long sessionId, CancellationToken ct = default)
     {
@@ -189,8 +258,8 @@ public sealed class ImportService(CatalogStore catalog, ImportStager stager, IJo
     }
 
     /// <summary>
-    /// What the Import page shows again (also after a restart): imports still running or committing, then the newest
-    /// committed import whose results were not dismissed.
+    /// What the Import page lists (also after a restart): imports queued, running or committing, then every committed
+    /// import whose results were not dismissed; newest first (spec "Queueing imports").
     /// </summary>
     public async Task<List<ImportSession>> OpenSessionsAsync(CancellationToken ct = default)
     {
@@ -199,7 +268,7 @@ public sealed class ImportService(CatalogStore catalog, ImportStager stager, IJo
             .Where(s => s.State == ImportSessionState.Scanning || s.State == ImportSessionState.Ready || s.State == ImportSessionState.Committing)
             .OrderByDescending(s => s.Id).ToListAsync(ct);
         var results = await db.ImportSessions.AsNoTracking()
-            .Where(s => s.State == ImportSessionState.Committed && !s.ResultsDismissed).OrderByDescending(s => s.Id).Take(1).ToListAsync(ct);
+            .Where(s => s.State == ImportSessionState.Committed && !s.ResultsDismissed).OrderByDescending(s => s.Id).ToListAsync(ct);
         return [.. running, .. results];
     }
 

@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 
 namespace AssetManager.Core.Domain;
 
@@ -68,4 +68,22 @@ public sealed record Location
     private static string Escape(string s) => s.Replace("%", "%25").Replace("|", "%7C");
 
     private static string Unescape(string s) => s.Replace("%7C", "|").Replace("%25", "%");
+}
+
+/// <summary>Full paths through containers, and where Explorer can show an item (design D16).</summary>
+public static class LocationPaths
+{
+    /// <summary>The outer file's path followed by every container step as a folder: <c>E:\Packs\Pack.zip\Models\tree.fbx</c>.</summary>
+    public static string Full(string outer, IReadOnlyList<string> inner) =>
+        inner.Aggregate(outer.TrimEnd('\\', '/'), (path, entry) => path + "\\" + entry.Replace('/', '\\').Trim('\\'));
+
+    /// <summary>
+    /// What Explorer should select: inside the outer container when Explorer browses that format as a folder (a zip),
+    /// down to the first entry, which is the file itself or a container Explorer cannot open (a package, an archive
+    /// inside the archive); otherwise the outer file.
+    /// </summary>
+    public static string RevealTarget(string outer, IReadOnlyList<string> inner, Func<string, bool> canBrowse) =>
+        inner.Count == 0 || !canBrowse(System.IO.Path.GetExtension(outer).ToLowerInvariant())
+            ? outer
+            : Full(outer, [inner[0]]);
 }

@@ -97,6 +97,36 @@ public class MainLayoutTests : BunitContext
     }
 
     [Fact]
+    public void App_bar_shows_the_page_title_after_the_app_name()
+    {
+        Services.AddSingleton<IWindowChrome>(new NoWindowChrome());
+
+        // Spec "Page title in the app bar": the page sets its title, the layout shows "Asset Manager / <Page>".
+        var cut = Render<MainLayout>(p => p.Add(x => x.Body, b =>
+        {
+            b.OpenComponent<AssetManager.Shared.Components.AppPageTitle>(0);
+            b.AddAttribute(1, nameof(AssetManager.Shared.Components.AppPageTitle.Title), "Sources");
+            b.CloseComponent();
+        }));
+
+        cut.WaitForAssertion(() => Assert.Equal("Asset Manager / Sources", Normalize(cut.Find("#app-title").TextContent)));
+        Assert.Equal("Sources", cut.Find(".mud-appbar #app-page-title").TextContent);
+        Assert.Empty(cut.FindAll(".mud-main-content h4"));
+    }
+
+    [Fact]
+    public void App_bar_without_a_page_title_has_no_separator_text()
+    {
+        Services.AddSingleton<IWindowChrome>(new NoWindowChrome());
+
+        var cut = Render<MainLayout>();
+        Assert.Empty(cut.FindAll("#app-page-title"));
+        Assert.StartsWith("Asset Manager", Normalize(cut.Find("#app-title").TextContent));
+    }
+
+    private static string Normalize(string text) => System.Text.RegularExpressions.Regex.Replace(text, @"\s+", " ").Trim();
+
+    [Fact]
     public void Caption_colours_follow_the_theme()
     {
         var chrome = new FakeChrome();

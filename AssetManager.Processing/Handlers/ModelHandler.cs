@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Processing.Models;
 using AssetManager.Processing.Settings;
 using Assimp;
@@ -87,9 +87,14 @@ public sealed class ModelHandler(IModelRenderer? renderer = null) : AssetTypeHan
     public static ModelRenderRequest BuildRenderRequest(HandlerItem item, PreviewOptions options, bool animated = false)
     {
         using var model = ModelAnalyzer.Load(item.PrimaryPath);
+        if (item.Align != (0, 0, 0))
+        {
+            var root = model.Scene.RootNode;
+            root.Transform = AssimpMatrix.FromNumerics(AssimpMatrix.ToNumerics(root.Transform) * Import.VariantGrouper.Rotation(item.Align));
+        }
         var (textures, _, neutral) = ResolveTextures(model.Scene, item, includeBytes: true);
         return new ModelRenderRequest(
-            ModelAnalyzer.ToGlb(model.Scene, animated), textures, item.Asset.Model?.Orientation ?? new ModelOrientation(),
+            model.ToGlb(animated), textures, item.Asset.Model?.Orientation ?? new ModelOrientation(),
             options.RenderSize, options.Elevations, options.AzimuthsPerRing, options.RenderQuality) { NeutralMaterials = neutral };
     }
 
@@ -97,13 +102,19 @@ public sealed class ModelHandler(IModelRenderer? renderer = null) : AssetTypeHan
     {
         using var model = ModelAnalyzer.Load(item.PrimaryPath);
         var (textures, _, neutral) = ResolveTextures(model.Scene, item, includeBytes: true);
-        return new ProbeRequest(ModelAnalyzer.ToGlb(model.Scene), textures, options.ProbeTileSize, options.RenderQuality) { NeutralMaterials = neutral };
+        return new ProbeRequest(model.ToGlb(), textures, options.ProbeTileSize, options.RenderQuality) { NeutralMaterials = neutral };
     }
 
     private static readonly string[] ImageExtensions = [".png", ".jpg", ".jpeg", ".tga", ".psd", ".tif", ".tiff", ".bmp", ".dds", ".webp", ".exr"];
 
     /// <summary>Whether a file extension (with the dot) is an image a texture can be read from.</summary>
     internal static bool IsTextureExtension(string extension) => ImageExtensions.Contains(extension.ToLowerInvariant());
+
+    /// <summary>Model formats that carry no materials or texture coordinates (design D14): no texture work at all.</summary>
+    public static readonly IReadOnlySet<string> NoMaterialFormats = new HashSet<string>([".stl", ".off"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether a model file (by extension, with the dot) can never show a texture.</summary>
+    public static bool HasNoMaterials(string extension) => NoMaterialFormats.Contains(extension);
 
     private static readonly (TextureType Type, string Slot)[] Slots =
     [
@@ -122,6 +133,9 @@ public sealed class ModelHandler(IModelRenderer? renderer = null) : AssetTypeHan
         var textures = new List<RenderTexture>();
         var missing = new List<string>();
         var neutral = new List<string>();
+        // Design D14: a format without materials, or a model without texture coordinates, cannot show a texture,
+        // so nothing is attached and nothing counts as missing.
+        if (HasNoMaterials(Path.GetExtension(item.PrimaryPath)) || !scene.Meshes.Any(m => m.HasTextureCoords(0))) return (textures, missing, neutral);
         var modelDir = Path.GetDirectoryName(item.PrimaryPath) ?? "";
         var byName = item.Companions
             .GroupBy(c => Path.GetFileName(c.File.FileName.Length > 0 ? c.File.FileName : c.LocalPath), StringComparer.OrdinalIgnoreCase)

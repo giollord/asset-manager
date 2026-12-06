@@ -1,4 +1,4 @@
-namespace AssetManager.Core.Domain;
+﻿namespace AssetManager.Core.Domain;
 
 /// <summary>Where a resolved file came from.</summary>
 public enum ResolvedFrom { StoredCopy, Live, Container }
@@ -44,4 +44,12 @@ public interface ILocationResolver
     /// <summary>Resolves a location without considering stored copies.</summary>
     /// <exception cref="OriginalUnavailableException">The original is not reachable.</exception>
     Task<ResolvedFile> ResolveAsync(Location location, CancellationToken ct = default);
+
+    /// <summary>The path for Explorer to select (see <see cref="LocationPaths.RevealTarget"/>); null when the outer file is not reachable.</summary>
+    string? RevealTarget(Location location, Func<string, bool> canBrowse) =>
+        GetOuterPath(location) is { } outer && File.Exists(outer) ? LocationPaths.RevealTarget(outer, location.Inner, canBrowse) : null;
+
+    /// <summary>The full path through containers; for a detached drive, under the root it was last seen at (null if never seen).</summary>
+    Task<string?> FullPathAsync(Location location, CancellationToken ct = default) =>
+        Task.FromResult(GetOuterPath(location) is { } outer ? LocationPaths.Full(outer, location.Inner) : null);
 }

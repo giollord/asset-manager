@@ -18,6 +18,8 @@ export function init(element, rings, azimuths, primary) {
         views.forEach((v, i) => { v.hidden = i !== index; });
         element.dataset.ring = ring;
         element.dataset.azimuth = azimuth;
+        // The axes indicator follows the viewpoint of the render shown (design D11).
+        element.dispatchEvent(new CustomEvent('turntable-view', { bubbles: true, detail: { ring, azimuth, rings, azimuths } }));
     };
     const turn = steps => { azimuth = ((azimuth + steps) % azimuths + azimuths) % azimuths; };
     const tilt = steps => { ring = Math.min(rings - 1, Math.max(0, ring + steps)); };

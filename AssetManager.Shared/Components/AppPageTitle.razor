@@ -1,0 +1,12 @@
+@using Microsoft.AspNetCore.Components.Sections
+
+@* The page's title (spec "Page title in the app bar", design D1): the browser/window title, and the "Asset Manager / <Title>"
+   part of the app bar, where MainLayout has the outlet. Pages do not repeat it as a heading. *@
+<PageTitle>@Title</PageTitle>
+<SectionContent SectionName="@SectionName"><span class="app-title-text" id="app-page-title">@Title</span></SectionContent>
+
+@code {
+    public const string SectionName = "page-title";
+
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+}

@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace AssetManager.Tests.Data;
@@ -55,6 +55,45 @@ public class CatalogSchemaTests
             Assert.Equal("red", a.Colors[0].Name);
             Assert.Equal(TriState.Yes, a.EffectiveLicense.Commercial);
         }
+    }
+
+    /// <summary>Design D13: variant files, their alignment, and companions that belong to one variant.</summary>
+    [Fact]
+    public async Task Format_variants_round_trip_and_go_with_the_asset()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        await using (var db = c.Db())
+        {
+            var obj = new AssetFile { Role = FileRole.Variant, FileName = "house.obj", Extension = ".obj", AlignRotX = 90, AlignRotZ = 270 };
+            var src = new Source { Kind = SourceKind.Folder, Location = new Location("ABCD1234", "Pack"), DisplayName = "Pack" };
+            src.Assets.Add(new Asset
+            {
+                Name = "house",
+                Type = AssetType.Model3D,
+                Files =
+                [
+                    new AssetFile { Role = FileRole.Primary, FileName = "house.glb", Extension = ".glb" },
+                    obj,
+                    new AssetFile { Role = FileRole.Companion, FileName = "house.mtl", Extension = ".mtl", VariantOf = obj },
+                ],
+            });
+            db.Sources.Add(src);
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = c.Db())
+        {
+            var a = await db.Assets.Include(x => x.Files).SingleAsync();
+            var variant = a.Files.Single(f => f.Role == FileRole.Variant);
+            Assert.Equal((90, 0, 270), (variant.AlignRotX, variant.AlignRotY, variant.AlignRotZ));
+            Assert.Equal(variant.Id, a.Files.Single(f => f.Extension == ".mtl").VariantOfFileId);
+            Assert.Null(a.Files.Single(f => f.Extension == ".glb").VariantOfFileId);
+            db.Assets.Remove(a);
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = c.Db())
+            Assert.Empty(await db.AssetFiles.IgnoreQueryFilters().ToListAsync());
     }
 
     [Fact]

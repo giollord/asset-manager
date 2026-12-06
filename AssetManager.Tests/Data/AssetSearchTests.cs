@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Platform;
 using AssetManager.Core.Search;
 using AssetManager.Data.Search;
@@ -50,6 +50,20 @@ public class AssetSearchTests
         Assert.Equal(["free"], await NamesAsync(search, new SearchQuery { Commercial = TriState.Yes }));
         Assert.Equal(["nc", "overridden"], (await NamesAsync(search, new SearchQuery { Commercial = TriState.No })).Order());
         Assert.Equal(["unknown"], await NamesAsync(search, new SearchQuery { Commercial = TriState.Unknown }));
+    }
+
+    /// <summary>Spec model-variants "Search by format path": every variant's path is searchable.</summary>
+    [Fact]
+    public async Task Text_search_matches_the_paths_of_every_format()
+    {
+        await using var kit = await AssetManager.Tests.Import.ImportKit.CreateAsync();
+        AssetManager.Tests.Import.FormatVariantTests.KenneyPack(kit.Catalog.Dir, "Roads", "house_type10");
+        await kit.CatalogAsync(new AssetManager.Processing.Import.ImportRequest([Path.Combine(kit.Catalog.Dir.Path, "Roads")], Depth: AiDepth.None));
+        var search = new AssetSearchService(kit.Store);
+
+        // The primary is the GLB; only its OBJ variant is under "OBJ format".
+        Assert.Equal(["house_type10"], await NamesAsync(search, new SearchQuery { Text = "OBJ format" }));
+        Assert.Equal(["house_type10"], await NamesAsync(search, new SearchQuery { Text = "FBX format" }));
     }
 
     [Fact]

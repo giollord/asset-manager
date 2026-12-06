@@ -1,4 +1,4 @@
-@page "/jobs"
+﻿@page "/jobs"
 @using AssetManager.AI.Enrichment
 @using AssetManager.Core.Domain
 @using AssetManager.Core.Jobs
@@ -7,12 +7,11 @@
 @inject IProgressHub Hub
 @inject JobQueue Queue
 @inject AiQueue Ai
+@inject ReenrichService Reenrich
 @inject AssetManager.Data.CatalogStore Catalog
 @inject Services.UiActions Ui
 
-<PageTitle>Jobs</PageTitle>
-
-<MudText Typo="Typo.h4" GutterBottom="true">Jobs</MudText>
+<AppPageTitle Title="Jobs" />
 
 <MudGrid Spacing="3">
     <MudItem xs="12" md="7">
@@ -51,6 +50,17 @@
                         <tr><td>This run</td><td id="ai-run">@s.Completed.ToString("N0") done, @s.Failed.ToString("N0") failed</td></tr>
                     </tbody>
                 </MudSimpleTable>
+                @if (s.WithoutJob > 0)
+                {
+                    @* Spec "Pending assets without an AI job": left pending by a job that was cancelled or by an older version. *@
+                    <MudStack Row="true" AlignItems="AlignItems.Center" Class="mt-2" id="ai-without-job">
+                        <MudText Typo="Typo.body2" Class="flex-grow-1"><span id="ai-without-job-count">@s.WithoutJob.ToString("N0")</span> waiting without a job</MudText>
+                        <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Primary" OnClick="EnrichNowAsync" id="ai-enrich-now"
+                                   Disabled="_busy" title="@(Reenrich.Available ? "Start an AI job for these assets" : ReenrichService.Unavailable)">Enrich now</MudButton>
+                        <MudButton Size="Size.Small" Variant="Variant.Outlined" OnClick="ClearWithoutJobAsync" id="ai-clear" Disabled="_busy"
+                                   title="Mark these assets &quot;not enriched&quot;">Clear</MudButton>
+                    </MudStack>
+                }
             }
         </MudPaper>
     </MudItem>
@@ -188,6 +198,31 @@
     private void Pause() => Ai.Pause();
 
     private void Resume() => Ai.Resume();
+
+    private bool _busy;
+
+    /// <summary>"Enrich now": one AI job for exactly the pending assets no job covers.</summary>
+    private Task EnrichNowAsync() => RunBusyAsync(async () =>
+    {
+        var ids = await Ai.WithoutJobAsync();
+        if (ids.Count > 0) await Reenrich.StartAsync(ids);
+    }, "AI enrichment started.");
+
+    private Task ClearWithoutJobAsync() => RunBusyAsync(() => Ai.ClearWithoutJobAsync(), "Marked as not enriched.");
+
+    private async Task RunBusyAsync(Func<Task> action, string done)
+    {
+        _busy = true;
+        try
+        {
+            await Ui.RunAsync(action, done);
+            await RefreshAiAsync();
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
 
     private Task CancelAiAsync() => Ui.RunAsync(() => Ai.CancelAsync(), "AI queue cancelled.");
 

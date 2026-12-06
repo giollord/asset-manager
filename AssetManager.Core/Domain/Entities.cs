@@ -1,4 +1,4 @@
-namespace AssetManager.Core.Domain;
+﻿namespace AssetManager.Core.Domain;
 
 /// <summary>A storage volume identified by its serial number, so re-lettered drives still resolve.</summary>
 public class Volume
@@ -164,6 +164,19 @@ public class AssetFile
     public string? Slot { get; set; }
     /// <summary>Companion textures: how the file was attached (design D20).</summary>
     public CompanionOrigin Origin { get; set; }
+    /// <summary>A companion of a format variant (e.g. the .mtl of the OBJ variant): that variant's file (design D13).</summary>
+    public long? VariantOfFileId { get; set; }
+    public AssetFile? VariantOf { get; set; }
+
+    /// <summary>A companion of the primary file (not of a format variant).</summary>
+    public bool OfPrimary => Role == FileRole.Companion && VariantOfFileId is null && VariantOf is null;
+    /// <summary>
+    /// Format variants: the axis-aligned rotation (degrees, multiples of 90, applied X then Y then Z like the asset's
+    /// orientation) that makes the variant match the primary, before the asset's orientation (design D13).
+    /// </summary>
+    public int AlignRotX { get; set; }
+    public int AlignRotY { get; set; }
+    public int AlignRotZ { get; set; }
     public StoredFile? Stored { get; set; }
 }
 

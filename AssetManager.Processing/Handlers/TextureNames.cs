@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+﻿using System.Text.RegularExpressions;
 
 namespace AssetManager.Processing.Handlers;
 
@@ -38,6 +38,33 @@ public static partial class TextureNames
             core.RemoveAt(core.Count - 1);
         return core.Count > 0 ? core : tokens;
     }
+
+    /// <summary>
+    /// The family of interchangeable atlases a texture belongs to (design D12): its core name without a trailing variant
+    /// part, a number optionally followed by one letter (<c>_01_A</c>, <c>_2</c>) or a single letter (<c>_B</c>). Null
+    /// when the name has no variant part, so <c>PolygonCity_Texture_01_A</c> and <c>PolygonCity_Texture_02_A</c> share
+    /// the family <c>polygoncity_texture</c> while <c>Wall</c> has none.
+    /// </summary>
+    public static string? AtlasFamily(string name)
+    {
+        var tokens = CoreTokens(name);
+        var n = tokens.Count;
+        if (n >= 3 && IsLetter(tokens[^1]) && tokens[^2].All(char.IsAsciiDigit)) n -= 2;
+        else if (n >= 2 && (tokens[^1].All(char.IsAsciiDigit) || IsLetter(tokens[^1]))) n -= 1;
+        else
+        {
+            // "Texture01", "Atlas2B": the number glued to the last word.
+            var m = GluedVariant().Match(tokens[^1]);
+            if (!m.Success || n == 1 && m.Groups[1].Length == 0) return null;
+            return string.Join("_", tokens.Take(n - 1).Append(m.Groups[1].Value).Where(t => t.Length > 0));
+        }
+        return string.Join("_", tokens.Take(n));
+
+        static bool IsLetter(string t) => t.Length == 1 && char.IsAsciiLetter(t[0]);
+    }
+
+    [GeneratedRegex(@"^([a-z]+)\d+[a-z]?$")]
+    private static partial Regex GluedVariant();
 
     /// <summary>The comparison key (see the class summary).</summary>
     public static string Key(string name) => string.Concat(CoreTokens(name));

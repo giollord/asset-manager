@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Data;
 using AssetManager.Processing.Models;
 using AssetManager.Processing.Settings;
@@ -62,6 +62,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
         await using var db = catalog.CreateDbContext();
         var asset = await db.AllAssets.AsNoTracking().Include(a => a.Files).ThenInclude(f => f.Stored).FirstAsync(a => a.Id == assetId, ct);
         if (asset.Type != AssetType.Model3D || asset.UserEdited.HasFlag(EditedFields.Textures) || asset.PrimaryFile is null) return [];
+        if (ModelHandler.HasNoMaterials(asset.PrimaryFile.Extension)) return []; // design D14: no candidates, no AI judging
 
         var pool = await PoolAsync(db, asset, ct);
         if (pool.Count == 0) return [];
@@ -285,7 +286,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
         await using (var db = catalog.CreateDbContext())
         {
             var file = await db.AssetFiles.AsNoTracking().FirstAsync(f => f.Id == fileId, ct);
-            var existing = await db.AssetFiles.Where(f => f.AssetId == asset.Id && f.Role == FileRole.Companion && f.Material == material
+            var existing = await db.AssetFiles.Where(f => f.AssetId == asset.Id && f.Role == FileRole.Companion && f.VariantOfFileId == null && f.Material == material
                                                           && (f.Slot == "map" || f.Slot == "normalMap" || f.Slot == "emissiveMap")).ToListAsync(ct);
             db.AssetFiles.RemoveRange(existing);
             db.AssetFiles.Add(CompanionOf(asset.Id, file, material, "map", origin));
@@ -336,7 +337,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
         var made = 0;
         foreach (var model in models)
         {
-            if (model.UserEdited.HasFlag(EditedFields.Textures) || model.PrimaryFile is null) continue;
+            if (model.UserEdited.HasFlag(EditedFields.Textures) || model.PrimaryFile is null || ModelHandler.HasNoMaterials(model.PrimaryFile.Extension)) continue;
             if (!model.Files.Any(f => f.Role == FileRole.Primary)) continue;
             List<(string Material, string? Missing)> materials;
             try
@@ -368,7 +369,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
     internal static Dictionary<string, PackTexture> PackTextures(IEnumerable<Asset> models)
     {
         var uses = models.SelectMany(m => m.Files
-                .Where(f => f.Role == FileRole.Companion && f.Slot == "map" && f.Material is { Length: > 0 } && ModelHandler.IsTextureExtension(f.Extension))
+                .Where(f => f.OfPrimary && f.Slot == "map" && f.Material is { Length: > 0 } && ModelHandler.IsTextureExtension(f.Extension))
                 .Select(f => (Model: m.Id, Key: TextureNames.Key(f.Material!), Path: f.RelativePath.Replace('\\', '/'), f.Id))
                 .DistinctBy(u => (u.Key, u.Path.ToLowerInvariant())))
             .Where(u => u.Key.Length > 0)
@@ -394,7 +395,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
         asset.Model = m with { TextureSuggestions = m.TextureSuggestions.Where(s => s.Material != suggestion.Material).Append(suggestion).ToList() };
     }
 
-    private static AssetFile CompanionOf(long assetId, AssetFile source, string material, string slot, CompanionOrigin origin) => new()
+    internal static AssetFile CompanionOf(long assetId, AssetFile source, string? material, string slot, CompanionOrigin origin) => new()
     {
         AssetId = assetId,
         Role = FileRole.Companion,
@@ -420,7 +421,7 @@ public sealed class TextureMatcher(CatalogStore catalog, ILocationResolver resol
             var primary = await resolver.ResolveAsync(asset.PrimaryFile!, ct);
             leases.Add(primary);
             var companions = new List<CompanionInput>();
-            foreach (var f in asset.Files.Where(f => f.Role == FileRole.Companion))
+            foreach (var f in asset.Files.Where(f => f.OfPrimary))
             {
                 try
                 {

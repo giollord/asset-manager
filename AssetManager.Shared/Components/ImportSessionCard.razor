@@ -1,0 +1,240 @@
+@using AssetManager.AI.Import
+@using AssetManager.Core.Domain
+@using AssetManager.Core.Jobs
+@using Microsoft.EntityFrameworkCore
+@using Microsoft.Extensions.Logging
+@implements IDisposable
+@inject ImportService Imports
+@inject IProgressHub Hub
+@inject AssetManager.Data.CatalogStore Catalog
+@inject ISnackbar Snackbar
+@inject Microsoft.Extensions.Logging.ILogger<ImportSessionCard> Log
+
+@* One queued, running or finished import on the import page (spec "Queueing imports", design D18). *@
+<MudPaper Outlined="true" Class="pa-3 mb-3 import-session" data-session="@SessionId" data-state="@_state">
+    <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2" Class="mb-2">
+        <MudIcon Icon="@Icons.Material.Filled.FileUpload" Size="Size.Small" Class="mud-text-secondary" />
+        <MudText Typo="Typo.subtitle1" Class="import-session-title" Style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"
+                 title="@string.Join("\n", _session?.Inputs ?? [])">@Title</MudText>
+        <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined" Class="import-session-status" Color="StatusColor">@StatusText</MudChip>
+    </MudStack>
+    @if (_session is null)
+    {
+        <MudProgressLinear Indeterminate="true" />
+    }
+    else if (_state != ImportSessionState.Committed)
+    {
+        @if (_importJob is not null)
+        {
+            <div class="import-progress mb-2"><JobProgressView Job="_importJob" /></div>
+            @ResumeAlert
+        }
+        <MudText Typo="Typo.body2" Class="mud-text-secondary mb-2 import-state">@StateText</MudText>
+        <MudStack Row="true" Justify="Justify.FlexEnd" Spacing="2">
+            <MudButton Variant="Variant.Outlined" Color="Color.Error" Size="Size.Small" Class="cancel-import"
+                       Disabled="_busy || _state is not (ImportSessionState.Scanning or ImportSessionState.Ready)" OnClick="CancelAsync">Cancel import</MudButton>
+        </MudStack>
+    }
+    else
+    {
+        <MudAlert Severity="Severity.Success" Dense="true" Class="mb-2 import-committed">
+            The import is in the catalog.@(AiRunning ? " AI enrichment continues in the background." : "")
+            Remove anything you do not want from Browse or Sources.
+        </MudAlert>
+        @if (AiRunning)
+        {
+            <div class="import-ai-progress mb-2"><JobProgressView Job="_importJob!" /></div>
+        }
+        else
+        {
+            @ResumeAlert
+        }
+        <ImportResultsView SessionId="SessionId" Version="_resultsVersion" />
+        <MudStack Row="true" Justify="Justify.FlexEnd" Spacing="2" Class="mt-2">
+            @if (AiRunning)
+            {
+                <MudButton Variant="Variant.Outlined" Color="Color.Error" Size="Size.Small" Disabled="_busy" OnClick="CancelAsync" Class="stop-ai">Stop AI enrichment</MudButton>
+            }
+            <MudButton Variant="Variant.Outlined" Size="Size.Small" Disabled="_busy" OnClick="DismissAsync" Class="dismiss-results">Dismiss</MudButton>
+        </MudStack>
+    }
+</MudPaper>
+
+@code {
+    [Parameter, EditorRequired] public long SessionId { get; set; }
+
+    /// <summary>The import left the list: dismissed, or cancelled before its commit.</summary>
+    [Parameter] public EventCallback<long> Closed { get; set; }
+
+    private ImportSession? _session;
+    private ImportSessionState? _state;
+    private JobSnapshot? _importJob;
+    private int _unenriched; // Full-AI session assets left not enriched or failed
+    private int _resultsVersion; // reloads the results view (the AI stages finished)
+    private bool _busy;
+
+    /// <summary>The committed import's AI stages are still running (an import without AI just finishes).</summary>
+    private bool AiRunning => _importJob is { IsActive: true } && _session is { AiDepth: not AiDepth.None };
+
+    /// <summary>Waiting in the queue for an earlier import (design D18).</summary>
+    private bool Waiting => _importJob is { IsActive: true } && _state == ImportSessionState.Scanning
+                            && (_importJob.State == JobState.Pending || _importJob.CurrentItem == ImportJob.WaitingText);
+
+    private bool Stopped => _importJob is { IsActive: false, State: JobState.Failed or JobState.Cancelled };
+
+    private string Title => _session is null ? "Import"
+        : _session.Inputs.Count == 1 ? Path.GetFileName(_session.Inputs[0].TrimEnd('\\', '/'))
+        : $"{_session.Inputs.Count} items";
+
+    private string StatusText =>
+        Stopped ? "Stopped"
+        : Waiting ? "Queued"
+        : _state == ImportSessionState.Committed ? AiRunning ? "AI enrichment" : "Done"
+        : "Importing";
+
+    private Color StatusColor => Stopped ? Color.Warning : _state == ImportSessionState.Committed && !AiRunning ? Color.Success : Color.Primary;
+
+    private string StateText => Waiting
+        ? "Waits until the earlier imports are in the catalog."
+        : _state switch
+        {
+            ImportSessionState.Scanning or ImportSessionState.Ready =>
+                "Reading the inputs and generating previews. The assets are added to the catalog once their previews are done; AI enrichment continues afterwards.",
+            ImportSessionState.Committing => "Adding the assets to the catalog...",
+            _ => "",
+        };
+
+    /// <summary>The import stopped early, or Full-AI assets were left without AI: offer to resume.</summary>
+    private RenderFragment ResumeAlert => __builder =>
+    {
+        if (_importJob is { IsActive: false } job && _state is not ImportSessionState.Cancelled
+            && (job.State is JobState.Failed or JobState.Cancelled || _unenriched > 0))
+        {
+            <MudAlert Severity="Severity.Warning" Dense="true" Class="mb-2 import-resume-alert">
+                @(job.State is JobState.Failed or JobState.Cancelled
+                    ? "The import stopped before it finished. Resuming continues after the last stage that completed."
+                    : $"{_unenriched} assets were left without AI enrichment. Resuming tries them again.")
+                <MudButton Variant="Variant.Filled" Color="Color.Primary" Size="Size.Small" Class="ml-3 import-resume" OnClick="ResumeAsync">Resume import</MudButton>
+            </MudAlert>
+        }
+    };
+
+    protected override async Task OnInitializedAsync()
+    {
+        Hub.Changed += OnJobChanged;
+        Hub.Finished += OnJobFinished;
+        await RefreshAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        await using var db = Catalog.CreateDbContext();
+        var session = await db.ImportSessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == SessionId);
+        if (session is null) return;
+        _session = session;
+        _state = session.State;
+        _importJob = await SnapshotAsync(db, session.JobId);
+        _unenriched = session.AiDepth == AiDepth.Full && _importJob is { IsActive: false }
+            ? await db.AllAssets.CountAsync(a => (a.ImportSessionId == session.Id || a.Source.CommittedFromSessionId == session.Id)
+                                                 && (a.AiStatus == AiStatus.NotEnriched || a.AiStatus == AiStatus.Failed))
+            : 0;
+    }
+
+    private async Task<JobSnapshot?> SnapshotAsync(AssetManager.Data.CatalogDbContext db, long? jobId)
+    {
+        if (jobId is not { } id) return null;
+        if (Hub.Get(id) is { } live) return live;
+        var job = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == id);
+        return job is null ? null : JobSnapshot.Of(job);
+    }
+
+    private async Task ResumeAsync()
+    {
+        try
+        {
+            await Imports.ResumeAsync(SessionId);
+            await RefreshAsync();
+        }
+        catch (InvalidOperationException e)
+        {
+            Snackbar.Add(e.Message, Severity.Warning);
+        }
+    }
+
+    /// <summary>
+    /// Before the commit this discards the import; after it, it only stops the AI work and the assets stay
+    /// (spec "Cancelling an import").
+    /// </summary>
+    private async Task CancelAsync()
+    {
+        _busy = true;
+        try
+        {
+            if (await Imports.CancelAsync(SessionId))
+            {
+                Snackbar.Add("Import cancelled; nothing was added to the catalog.", Severity.Info);
+                await Closed.InvokeAsync(SessionId);
+            }
+            else
+            {
+                Snackbar.Add("AI enrichment stopped. The imported assets stay in the catalog.", Severity.Info);
+                await RefreshAsync();
+            }
+        }
+        finally { _busy = false; }
+    }
+
+    private async Task DismissAsync()
+    {
+        _busy = true;
+        try
+        {
+            await Imports.DismissAsync(SessionId);
+            await Closed.InvokeAsync(SessionId);
+        }
+        finally { _busy = false; }
+    }
+
+    private bool Watches(long jobId) => _session?.JobId == jobId;
+
+    private void OnJobChanged(JobSnapshot job)
+    {
+        if (!Watches(job.Id)) return;
+        Update(async () =>
+        {
+            _importJob = job;
+            // The assets are committed once the previews are done; the AI stages follow.
+            if (_state != ImportSessionState.Committed && job.StageIndex > ImportJob.CommitStage) await RefreshAsync();
+        });
+    }
+
+    private void OnJobFinished(JobSnapshot job)
+    {
+        if (!Watches(job.Id)) return;
+        Update(async () =>
+        {
+            await RefreshAsync();
+            _resultsVersion++; // the AI stages may have moved skips or changed names
+        });
+    }
+
+    /// <summary>Runs a hub-triggered update on the renderer; failures are logged instead of vanishing with the task.</summary>
+    private void Update(Func<Task> update) => _ = InvokeAsync(async () =>
+    {
+        try
+        {
+            await update();
+            StateHasChanged();
+        }
+        catch (Exception e)
+        {
+            Log.LogError(e, "Import card update failed");
+        }
+    });
+
+    public void Dispose()
+    {
+        Hub.Changed -= OnJobChanged;
+        Hub.Finished -= OnJobFinished;
+    }
+}

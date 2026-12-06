@@ -1,4 +1,4 @@
-using AssetManager.Core;
+﻿using AssetManager.Core;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Platform;
 using AssetManager.Core.Settings;
@@ -45,6 +45,7 @@ public static class ProcessingServiceCollectionExtensions
         services.AddSingleton<IAssetTypeHandler, DocumentHandler>();
         services.TryAddSingleton<CompanionResolver>();
         services.TryAddSingleton<PreviewService>();
+        services.TryAddSingleton<IViewerRequestSource>(sp => sp.GetRequiredService<PreviewService>());
         services.TryAddSingleton(sp => new TextureMatcher(sp.GetRequiredService<AssetManager.Data.CatalogStore>(), sp.GetRequiredService<ILocationResolver>(),
             sp.GetRequiredService<PreviewSettings>(), sp.GetService<Models.IModelRenderer>()));
         services.TryAddSingleton<ITextureMatcher>(sp => sp.GetRequiredService<TextureMatcher>());

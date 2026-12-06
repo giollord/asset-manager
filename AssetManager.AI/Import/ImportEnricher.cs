@@ -1,4 +1,4 @@
-using AssetManager.AI.Enrichment;
+﻿using AssetManager.AI.Enrichment;
 using AssetManager.AI.Runtime;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
@@ -58,7 +58,7 @@ public sealed class ImportEnricher(
     {
         var session = await SessionAsync(sessionId, ct);
         var sourceIds = await SourceIdsAsync(sessionId, ct);
-        progress.SetStage("AI pack pass", stage, stageCount, sourceIds.Count);
+        progress.SetStage(PackStage, stage, stageCount, sourceIds.Count);
         if (session.AiDepth != AiDepth.None && session.StagedThrough < PackPassDone) await WaitForModelAsync(progress, ct);
         if (session.AiDepth == AiDepth.None || session.StagedThrough >= PackPassDone || Chat() is not { } client)
         {
@@ -81,44 +81,86 @@ public sealed class ImportEnricher(
             if (current.FirstOrDefault(id => !attempted.Contains(id)) is not (var sourceId and not 0)) break;
             attempted.Add(sourceId);
             if (attempted.Count > sourceIds.Count) progress.SetTotal(attempted.Count);
-            await using var db = catalog.CreateDbContext();
-            var source = await db.AllSources.FirstOrDefaultAsync(s => s.Id == sourceId, ct);
-            if (source is null) { progress.Advance(1); continue; }
-            if (source.Description is not null) { progress.Advance(1, source.DisplayName); continue; } // done before a restart
-            // Tags too: the assets can already have a pack tag (a shared tag of the import, AI tags copied from an identical asset).
-            var assets = await db.AllAssets.Include(a => a.Files).Include(a => a.Tags).Where(a => a.SourceId == sourceId).ToListAsync(ct);
-            var skips = await db.StagedSkips.AsNoTracking().Where(s => s.SourceId == sourceId).ToListAsync(ct);
-            if (assets.Count == 0 && !skips.Any(s => s.Kind is SkipKind.Noted or SkipKind.Document)) { progress.Advance(1); continue; }
-            progress.SetCurrentItem(source.DisplayName);
-            try
-            {
-                var input = await PackInputAsync(db, source, assets, skips, classifier, session.Instruction, ct);
-                var result = await PackPass.RunAsync(chat, input, Modalities().Vision, ct);
-                var defaults = PackPass.Apply(source, input, result);
-                var tags = await TagService.GetOrCreateAsync(db, defaults.Tags, ct);
-                foreach (var asset in assets)
-                {
-                    // Pack defaults are inherited at import (origin Import), so the item pass's own AI tags add to them.
-                    foreach (var tag in tags.Where(t => !asset.Tags.Any(x => x.TagId == t.Id && t.Id != 0) && !asset.Tags.Any(x => ReferenceEquals(x.Tag, t))))
-                        asset.Tags.Add(new AssetTag { Tag = tag, Origin = TagOrigin.Import });
-                    if (asset.Style.Count == 0 && !asset.UserEdited.HasFlag(EditedFields.Style)) asset.Style = [.. defaults.Style];
-                    if (session.AiDepth == AiDepth.PackOnly && asset.AiStatus == AiStatus.Pending)
-                    {
-                        asset.AiStatus = AiStatus.Enriched;
-                        asset.AiInputMode = AiInputMode.None;
-                    }
-                }
-                await SaveSurvivingAsync(db, ct);
-            }
-            catch (AiOutputException e)
-            {
-                progress.Fail($"source:{sourceId}", source.DisplayName, e.Message);
-            }
-            progress.Advance(1, source.DisplayName);
+            await SummarizeSourceAsync(chat, classifier, sourceId, session.Instruction, session.AiDepth == AiDepth.PackOnly, progress, ct);
         }
         await MarkStageAsync(sessionId, PackPassDone, ct);
         catalog.NotifyContentChanged();
     }
+
+    /// <summary>
+    /// The pack pass for one source (import and "pack summaries after import", design D17). Skips a source that already
+    /// has a description (done before a restart) or has nothing to summarize. <paramref name="packDepth"/>: pending
+    /// assets count as enriched at pack depth ("Pack summary only" imports).
+    /// </summary>
+    private async Task SummarizeSourceAsync(StructuredChat chat, FileClassifier classifier, long sourceId, string? instruction, bool packDepth,
+        IJobProgress progress, CancellationToken ct)
+    {
+        await using var db = catalog.CreateDbContext();
+        var source = await db.AllSources.FirstOrDefaultAsync(s => s.Id == sourceId, ct);
+        if (source is null) { progress.Advance(1); return; }
+        if (source.Description is not null) { progress.Advance(1, source.DisplayName); return; } // done before a restart
+        // Tags too: the assets can already have a pack tag (a shared tag of the import, AI tags copied from an identical asset).
+        var assets = await db.AllAssets.Include(a => a.Files).Include(a => a.Tags).Where(a => a.SourceId == sourceId).ToListAsync(ct);
+        var skips = await db.StagedSkips.AsNoTracking().Where(s => s.SourceId == sourceId).ToListAsync(ct);
+        if (assets.Count == 0 && !skips.Any(s => s.Kind is SkipKind.Noted or SkipKind.Document)) { progress.Advance(1); return; }
+        progress.SetCurrentItem(source.DisplayName);
+        try
+        {
+            var input = await PackInputAsync(db, source, assets, skips, classifier, instruction, ct);
+            var result = await PackPass.RunAsync(chat, input, Modalities().Vision, ct);
+            var defaults = PackPass.Apply(source, input, result);
+            var tags = await TagService.GetOrCreateAsync(db, defaults.Tags, ct);
+            foreach (var asset in assets)
+            {
+                // Pack defaults are inherited at import (origin Import), so the item pass's own AI tags add to them.
+                foreach (var tag in tags.Where(t => !asset.Tags.Any(x => x.TagId == t.Id && t.Id != 0) && !asset.Tags.Any(x => ReferenceEquals(x.Tag, t))))
+                    asset.Tags.Add(new AssetTag { Tag = tag, Origin = TagOrigin.Import });
+                if (asset.Style.Count == 0 && !asset.UserEdited.HasFlag(EditedFields.Style)) asset.Style = [.. defaults.Style];
+                if (packDepth && asset.AiStatus == AiStatus.Pending)
+                {
+                    asset.AiStatus = AiStatus.Enriched;
+                    asset.AiInputMode = AiInputMode.None;
+                }
+            }
+            await SaveSurvivingAsync(db, ct);
+        }
+        catch (AiOutputException e)
+        {
+            progress.Fail($"source:{sourceId}", source.DisplayName, e.Message);
+        }
+        progress.Advance(1, source.DisplayName);
+    }
+
+    /// <summary>
+    /// Pack summaries after import (spec "Pack summaries after import", design D17): the pack pass for the given sources
+    /// that still have no description. The assets' AI status is left alone. A resumed job counts the summarized ones as done.
+    /// </summary>
+    public async Task SummarizeSourcesAsync(IReadOnlyList<long> sourceIds, IJobProgress progress, CancellationToken ct)
+    {
+        List<long> left;
+        await using (var db = catalog.CreateDbContext())
+        {
+            var open = new HashSet<long>();
+            foreach (var chunk in sourceIds.Chunk(500))
+                open.UnionWith(await db.Sources.Where(s => chunk.Contains(s.Id) && s.Description == null).Select(s => s.Id).ToListAsync(ct));
+            left = sourceIds.Where(open.Contains).ToList();
+        }
+        progress.ResumeStage(PackStage, 0, 1, sourceIds.Count, sourceIds.Count - left.Count);
+        if (left.Count == 0) return;
+        await WaitForModelAsync(progress, ct);
+        if (Chat() is not { } client) throw new InvalidOperationException(SourceSummaryService.Unavailable);
+        var chat = new StructuredChat(client, _log);
+        var classifier = new FileClassifier(await classification.GetAsync(ct));
+        foreach (var sourceId in left)
+        {
+            ct.ThrowIfCancellationRequested();
+            await SummarizeSourceAsync(chat, classifier, sourceId, null, packDepth: false, progress, ct);
+            catalog.NotifyContentChanged();
+        }
+    }
+
+    /// <summary>The stage name of pack summaries.</summary>
+    public const string PackStage = "AI pack pass";
 
     public async Task ItemPassAsync(long sessionId, IJobProgress progress, int stage, int stageCount, CancellationToken ct)
     {
@@ -128,7 +170,13 @@ public sealed class ImportEnricher(
         await using (var db = catalog.CreateDbContext())
             pending = await db.AllAssets.Where(a => sourceIds.Contains(a.SourceId) && a.AiStatus == AiStatus.Pending).OrderBy(a => a.SourceId).ThenBy(a => a.Id)
                 .Select(a => a.Id).ToListAsync(ct);
-        progress.SetStage("AI item pass", stage, stageCount, pending.Count);
+        // A resumed pass counts the session's assets it already enriched (or failed) as done (design D6).
+        int processed;
+        await using (var db = catalog.CreateDbContext())
+            processed = session.AiDepth == AiDepth.Full
+                ? await db.AllAssets.CountAsync(a => sourceIds.Contains(a.SourceId) && (a.AiStatus == AiStatus.Enriched || a.AiStatus == AiStatus.Failed), ct)
+                : 0;
+        progress.ResumeStage(AiQueue.ItemStage, stage, stageCount, processed + pending.Count, processed);
         if (session.AiDepth == AiDepth.Full && pending.Count > 0) await WaitForModelAsync(progress, ct);
         if (session.AiDepth != AiDepth.Full || pending.Count == 0 || Chat() is not { } client)
         {
@@ -148,7 +196,7 @@ public sealed class ImportEnricher(
             await using var db = catalog.CreateDbContext();
             pending = (await db.AllAssets.Where(a => sourceIds.Contains(a.SourceId) && a.AiStatus == AiStatus.Pending).OrderBy(a => a.Id)
                 .Select(a => a.Id).ToListAsync(ct)).Where(id => !attempted.Contains(id)).ToList();
-            if (pending.Count > 0) progress.SetTotal(attempted.Count + pending.Count);
+            if (pending.Count > 0) progress.SetTotal(processed + attempted.Count + pending.Count);
         }
         await ConsensusAsync(chat, await SourceIdsAsync(sessionId, ct), progress, ct);
         await PackTexturesAsync(await SourceIdsAsync(sessionId, ct), progress, ct);
@@ -427,27 +475,41 @@ public sealed class ImportEnricher(
         }
     }
 
+    /// <summary>The assets of <paramref name="assetIds"/> still waiting for enrichment, in the given order.</summary>
+    private async Task<List<long>> PendingAsync(IReadOnlyList<long> assetIds, CancellationToken ct)
+    {
+        var pending = new HashSet<long>();
+        await using var db = catalog.CreateDbContext();
+        foreach (var chunk in assetIds.Chunk(500))
+            pending.UnionWith(await db.AllAssets.Where(a => chunk.Contains(a.Id) && a.AiStatus == AiStatus.Pending).Select(a => a.Id).ToListAsync(ct));
+        return assetIds.Where(pending.Contains).ToList();
+    }
+
     /// <summary>
     /// Enriches a selection outside an import (re-import with re-enrichment, AI corrections): the "ai.enrich" job.
     /// Without a model the pending assets become "not enriched" with one warning.
     /// </summary>
     public async Task EnrichSelectionAsync(IReadOnlyList<long> assetIds, string? instruction, string? correction, IJobProgress progress, CancellationToken ct)
     {
-        progress.SetStage("AI item pass", 0, 1, assetIds.Count);
-        await WaitForModelAsync(progress, ct);
-        if (Chat() is not { } client)
+        // The callers mark the selection pending before queueing it, and each enriched (or failed) asset leaves that state,
+        // so a resumed job continues with what is still pending, and counts the rest as done (spec "Background processing
+        // and progress", design D6).
+        var pending = await PendingAsync(assetIds, ct);
+        progress.ResumeStage(AiQueue.ItemStage, 0, 1, assetIds.Count, assetIds.Count - pending.Count);
+        if (pending.Count > 0) await WaitForModelAsync(progress, ct);
+        if (pending.Count == 0 || Chat() is not { } client)
         {
             await using var db = catalog.CreateDbContext();
             var n = 0;
-            foreach (var chunk in assetIds.Chunk(500))
+            foreach (var chunk in pending.Chunk(500))
                 n += await db.AllAssets.Where(a => chunk.Contains(a.Id) && a.AiStatus == AiStatus.Pending)
                     .ExecuteUpdateAsync(s => s.SetProperty(a => a.AiStatus, AiStatus.NotEnriched), ct);
             if (n > 0) progress.Warn("ai", null, "No AI model is installed: assets are cataloged without AI enrichment (\"not enriched\").");
-            progress.Advance(assetIds.Count);
+            progress.Advance(pending.Count);
             return;
         }
         var chat = new StructuredChat(client, _log);
-        await EnrichAssetsAsync(chat, assetIds, instruction, correction, progress, ct);
+        await EnrichAssetsAsync(chat, pending, instruction, correction, progress, ct);
         await ConsensusAsync(chat, await WholeSourcesAsync(assetIds, ct), progress, ct);
         await using (var db = catalog.CreateDbContext())
         {
@@ -516,6 +578,12 @@ public sealed class ImportEnricher(
     private async Task<List<long>> SourceIdsAsync(long sessionId, CancellationToken ct)
     {
         await using var db = catalog.CreateDbContext();
+        return await SessionSourceIdsAsync(db, sessionId, ct);
+    }
+
+    /// <summary>The sources an import session enriches: staged, committed, or the existing source it imports into.</summary>
+    public static async Task<List<long>> SessionSourceIdsAsync(CatalogDbContext db, long sessionId, CancellationToken ct)
+    {
         // Files imported into an existing source are committed into it before the AI stages run.
         var into = await db.ImportSessions.Where(s => s.Id == sessionId).Select(s => s.IntoSourceId).FirstOrDefaultAsync(ct);
         return await db.AllSources.Where(s => s.ImportSessionId == sessionId || s.CommittedFromSessionId == sessionId || s.Id == into)

@@ -1,4 +1,4 @@
-@using AssetManager.Core.Domain
+﻿@using AssetManager.Core.Domain
 @using AssetManager.Core.Platform
 @using AssetManager.Processing.Containers
 @using AssetManager.Processing.Export
@@ -37,8 +37,10 @@
             }
             else if (_kind == "image")
             {
+                @* Fitted, a small image fills the viewer with sharp pixels (design D9); actual size shows it 1:1. *@
                 <img src="@_url" alt="@Name" id="original-image" @onclick="() => _actualSize = !_actualSize"
-                     style="@(_actualSize ? "max-width: none; cursor: zoom-out" : "max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in")" />
+                     class="@(_actualSize ? "" : _small ? AssetManager.Shared.Services.PreviewImage.Pixelated : AssetManager.Shared.Services.PreviewImage.Fill)"
+                     style="@(_actualSize ? "max-width: none; cursor: zoom-out" + (_small ? "; image-rendering: pixelated" : "") : "cursor: zoom-in")" />
             }
             else if (_kind == "audio")
             {
@@ -58,7 +60,7 @@
     </DialogContent>
     <DialogActions>
         <MudButton StartIcon="@Icons.Material.Filled.OpenInNew" OnClick="OpenExternallyAsync" id="original-open">Open externally</MudButton>
-        <MudButton StartIcon="@Icons.Material.Filled.FolderOpen" OnClick="RevealAsync" id="original-reveal">@(_inContainer ? "Show container in Explorer" : "Show in Explorer")</MudButton>
+        <MudButton StartIcon="@Icons.Material.Filled.FolderOpen" OnClick="RevealAsync" id="original-reveal">Show in Explorer</MudButton>
         <MudSpacer />
         <MudButton OnClick="() => Dialog.Close()">Close</MudButton>
     </DialogActions>
@@ -83,6 +85,9 @@
     private string? _url;
     private string? _error;
     private bool _actualSize;
+
+    /// <summary>The image is smaller than the fitted viewer (about 1100×600 at the dialog's size): drawn pixelated.</summary>
+    private bool _small;
     private bool _inContainer;
     private IJSObjectReference? _module;
 
@@ -98,6 +103,7 @@
         try
         {
             _content = await Media.LoadAsync(AssetId, Type);
+            _small = _kind == "image" && AssetManager.Shared.Services.PreviewImage.Size(_content.Bytes) is { } px && px.Width < 1100 && px.Height < 600;
             _module = await JS.InvokeAsync<IJSObjectReference>("import", "./_content/AssetManager.Shared/js/viewer.js");
             using var stream = new DotNetStreamReference(new MemoryStream(_content.Bytes));
             _url = await _module.InvokeAsync<string>("blobUrl", stream, _content.Mime);
@@ -123,7 +129,7 @@
     /// <summary>Selects the file in Explorer; for a file inside an archive or package, the outermost container file.</summary>
     private Task RevealAsync() => Ui.RunAsync(async () =>
     {
-        var path = await Exporter.RevealablePathAsync(AssetId)
+        var path = await Exporter.RevealTargetAsync(AssetId, Shell.CanBrowseInto)
                    ?? throw new InvalidOperationException("The original's drive is not attached.");
         await Shell.RevealAsync(path);
     });

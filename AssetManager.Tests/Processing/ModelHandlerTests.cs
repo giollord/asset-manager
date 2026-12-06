@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using AssetManager.Core.Domain;
 using AssetManager.Processing.Handlers;
 using AssetManager.Processing.Models;
@@ -172,6 +172,29 @@ public class ModelHandlerTests
 
         Assert.Equal(OrientationDecidedBy.User, item.Asset.Model!.Orientation.DecidedBy);
         Assert.Equal(90, item.Asset.Model.Orientation.RotY);
+    }
+
+    /// <summary>Design D14: an STL, or a model without texture coordinates, gets no texture and is never "textures missing".</summary>
+    [Fact]
+    public async Task Models_that_cannot_show_a_texture_get_none_and_miss_none()
+    {
+        using var dir = FixtureBuilder.TempDir();
+        var noUvScene = Box(new BoxOptions { DiffuseTexture = "barrel_albedo.png" });
+        noUvScene.Meshes[0].TextureCoordinateChannels[0].Clear();
+        noUvScene.Meshes[0].UVComponentCount[0] = 0;
+        var noUv = Item(Write(dir, "a/barrel.obj", noUvScene, "obj"));
+        await Processor().ProcessAsync(noUv, new PreviewOptions());
+        Assert.False(noUv.Asset.TexturesMissing);
+        Assert.Empty(noUv.Asset.Model!.MissingTextures);
+
+        var stlPath = Write(dir, "b/crate.stl", Box(new BoxOptions { Material = "Wood" }), "stl");
+        var png = Path.Combine(dir.Path, "b", "crate.png");
+        using (var img = new MagickImage(MagickColors.SaddleBrown, 8, 8)) img.Write(png);
+        // Even a texture handed in as a companion (e.g. from an older catalog) is not used.
+        var stl = Item(stlPath, new CompanionInput(new AssetFile { FileName = "crate.png", RelativePath = "crate.png", Extension = ".png" }, png));
+        await Processor().ProcessAsync(stl, new PreviewOptions());
+        Assert.False(stl.Asset.TexturesMissing);
+        Assert.Empty(ModelHandler.BuildRenderRequest(stl, new PreviewOptions()).Textures);
     }
 
     [Fact]

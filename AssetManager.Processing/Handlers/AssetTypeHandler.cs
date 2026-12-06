@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.Json;
 using AssetManager.Core.Domain;
 using AssetManager.Processing.Settings;
@@ -21,6 +21,12 @@ public sealed class HandlerItem
     public required string PrimaryPath { get; init; }
 
     public IReadOnlyList<CompanionInput> Companions { get; init; } = [];
+
+    /// <summary>
+    /// A format variant shown instead of the primary (design D13): the rotation that aligns it to the primary,
+    /// applied before the asset's orientation.
+    /// </summary>
+    public (int X, int Y, int Z) Align { get; init; }
 
     /// <summary>Unity's embedded preview.png, when the file came from a .unitypackage.</summary>
     public string? UnityPreviewPath { get; init; }

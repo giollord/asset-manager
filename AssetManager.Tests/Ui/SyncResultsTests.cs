@@ -61,7 +61,9 @@ public class SyncResultsTests : BunitContext
         view.Find(".rescan-import-added").Click();
 
         view.WaitForAssertion(() => Assert.EndsWith("/import", Services.GetRequiredService<NavigationManager>().Uri));
-        var session = Assert.Single(await kit.Imports.OpenSessionsAsync(Ct));
+        // The newest one; the first import's results stay until dismissed (spec "Import results").
+        var session = (await kit.Imports.OpenSessionsAsync(Ct)).First();
+        Assert.NotNull(session.IntoSourceId);
         long sourceId;
         await using (var db = kit.Catalog.Db()) sourceId = await db.Sources.Select(s => s.Id).SingleAsync(Ct);
         Assert.Equal(sourceId, session.IntoSourceId);

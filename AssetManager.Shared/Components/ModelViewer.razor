@@ -1,15 +1,16 @@
-@using AssetManager.Core.Domain
+﻿@using AssetManager.Core.Domain
 @using AssetManager.Processing.Handlers
 @using AssetManager.Processing.Models
 @using AssetManager.Processing.Containers
 @implements IAsyncDisposable
 @inject IJSRuntime JS
-@inject PreviewService Previews
+@inject IServiceProvider Services
+@using AssetManager.Core.Settings
 
 @* Interactive three.js viewer of a model's original (orbit with the mouse); the orientation can be changed live. When
    the original is unavailable, the stored renders are shown as a turntable instead (spec "View model with the drive
    detached", design D18). *@
-@if (_missing is not null && FallbackToRenders)
+@if (_missing is not null && FallbackToRenders && !Background)
 {
     <div class="model-viewer model-viewer-fallback" style="display: flex; flex-direction: column; gap: 4px; height: @(CssHeight ?? $"{Height}px")">
         <MudText Typo="Typo.caption" Class="mud-text-secondary viewer-fallback-note" title="@($"Missing: {_missing}")">
@@ -28,9 +29,80 @@ else
     {
         <MudProgressCircular Indeterminate="true" Size="Size.Small" Style="position: absolute; left: 50%; top: 50%" />
     }
-    @if (_error is not null)
+    @if (_error is not null && !Background)
     {
         <MudText Typo="Typo.body2" Class="mud-text-secondary pa-3 viewer-error" Style="position: absolute; inset: 0">@_error</MudText>
+    }
+    @if (_viewer is not null)
+    {
+        @* Switchable atlases (spec "Switchable texture atlases", design D12): shown only, until "Use for this model". *@
+        @if (_atlases.Count > 0)
+        {
+            <div class="viewer-atlases" style="position: absolute; left: 4px; bottom: 4px; display: flex; flex-direction: column; gap: 2px; align-items: flex-start">
+                @for (var i = 0; i < _atlases.Count; i++)
+                {
+                    var index = i;
+                    var set = _atlases[i];
+                    var shown = _atlasShown[i];
+                    <div style="display: flex; gap: 4px; align-items: center">
+                        <MudMenu Size="Size.Small" Dense="true" Variant="Variant.Outlined" StartIcon="@Icons.Material.Filled.Texture"
+                                 Label="@Name(set, shown)" AnchorOrigin="Origin.TopLeft" TransformOrigin="Origin.BottomLeft"
+                                 id="@($"viewer-atlas-{index}")" title="@($"Texture{(set.Material is { Length: > 0 } m ? $" of {m}" : "")}: switch between the pack's atlases")">
+                            @foreach (var choice in set.Choices)
+                            {
+                                <MudMenuItem OnClick="() => ShowAtlasAsync(index, choice.FileId)" Icon="@(choice.FileId == shown ? Icons.Material.Filled.Check : null)"
+                                             id="@($"viewer-atlas-{index}-{choice.FileId}")">@choice.Name@(choice.FileId == set.CurrentFileId ? " (current)" : "")</MudMenuItem>
+                            }
+                        </MudMenu>
+                        @if (shown != set.CurrentFileId)
+                        {
+                            <MudButton Size="Size.Small" Variant="Variant.Filled" Color="Color.Primary" Disabled="_savingAtlas" OnClick="() => UseAtlasAsync(index)"
+                                       id="@($"viewer-atlas-use-{index}")">Use for this model</MudButton>
+                        }
+                    </div>
+                }
+                @if (_atlasError is not null)
+                {
+                    <MudText Typo="Typo.caption" Color="Color.Error" id="viewer-atlas-error">@_atlasError</MudText>
+                }
+            </div>
+        }
+        @* View modes (spec model-viewer, design D11): kept in the app settings for every viewer. *@
+        <div class="viewer-modes" style="position: absolute; top: 4px; right: 4px; display: flex; gap: 2px">
+            @if (_formats.Count > 1)
+            {
+                @* Spec model-variants "Choosing a variant in the viewer": starts with the primary. *@
+                <MudMenu Size="Size.Small" Dense="true" Variant="Variant.Text" Label="@(_formats.FirstOrDefault(f => f.FileId == _fileId)?.Format ?? "")"
+                         AnchorOrigin="Origin.BottomRight" TransformOrigin="Origin.TopRight" id="viewer-format" title="File format shown">
+                    @foreach (var format in _formats)
+                    {
+                        <MudMenuItem OnClick="() => ShowFormatAsync(format.FileId)" Icon="@(format.FileId == _fileId ? Icons.Material.Filled.Check : null)"
+                                     id="@($"viewer-format-{format.FileId}")" title="@format.RelativePath">@format.Format@(format.Primary ? " (primary)" : "")</MudMenuItem>
+                    }
+                </MudMenu>
+            }
+            <MudMenu Icon="@Icons.Material.Filled.Grid4x4" Size="Size.Small" Dense="true" AnchorOrigin="Origin.BottomRight" TransformOrigin="Origin.TopRight"
+                     id="viewer-geometry" title="@($"Geometry: {Label(_mode.Geometry)}")">
+                @foreach (var g in Enum.GetValues<ViewerGeometry>())
+                {
+                    <MudMenuItem OnClick="() => SetModeAsync(_mode with { Geometry = g })" Icon="@(g == _mode.Geometry ? Icons.Material.Filled.Check : null)" id="@($"viewer-geometry-{g}")">@Label(g)</MudMenuItem>
+                }
+            </MudMenu>
+            <MudMenu Icon="@Icons.Material.Filled.Palette" Size="Size.Small" Dense="true" AnchorOrigin="Origin.BottomRight" TransformOrigin="Origin.TopRight"
+                     id="viewer-color" title="@($"Colour: {Label(_mode.Color)}")">
+                @foreach (var c in Enum.GetValues<ViewerColor>())
+                {
+                    <MudMenuItem OnClick="() => SetModeAsync(_mode with { Color = c })" Icon="@(c == _mode.Color ? Icons.Material.Filled.Check : null)" id="@($"viewer-color-{c}")">@Label(c)</MudMenuItem>
+                }
+            </MudMenu>
+            <MudMenu Icon="@Icons.Material.Filled.FlipToBack" Size="Size.Small" Dense="true" AnchorOrigin="Origin.BottomRight" TransformOrigin="Origin.TopRight"
+                     id="viewer-faces" title="@($"Faces: {Label(_mode.Faces)}")">
+                @foreach (var f in Enum.GetValues<ViewerFaces>())
+                {
+                    <MudMenuItem OnClick="() => SetModeAsync(_mode with { Faces = f })" Icon="@(f == _mode.Faces ? Icons.Material.Filled.Check : null)" id="@($"viewer-faces-{f}")">@Label(f)</MudMenuItem>
+                }
+            </MudMenu>
+        </div>
     }
 </div>
 }
@@ -49,6 +121,67 @@ else
     /// <summary>The rotation shown (degrees about X, Y, Z); changes apply without reloading.</summary>
     [Parameter] public (int X, int Y, int Z) Rotation { get; set; }
 
+    /// <summary>
+    /// Loading out of sight (the details still show the renders, design D15): a failure shows nothing and only raises
+    /// <see cref="OnUnavailable"/>.
+    /// </summary>
+    [Parameter] public bool Background { get; set; }
+
+    /// <summary>The live model is shown (its createViewer resolved).</summary>
+    [Parameter] public EventCallback OnReady { get; set; }
+
+    /// <summary>The model cannot be shown live (original unavailable or unreadable).</summary>
+    [Parameter] public EventCallback OnUnavailable { get; set; }
+
+    private readonly CancellationTokenSource _cts = new();
+
+    /// <summary>The view modes, as sent to modelRenderer.js (enum names).</summary>
+    public sealed record ViewMode(ViewerGeometry Geometry, ViewerColor Color, ViewerFaces Faces)
+    {
+        public object Js => new { geometry = Geometry.ToString(), color = Color.ToString(), faces = Faces.ToString() };
+    }
+
+    public static string Label(ViewerGeometry g) => g switch
+    {
+        ViewerGeometry.ShadedWireframe => "Solid + wireframe",
+        ViewerGeometry.Wireframe => "Wireframe",
+        _ => "Solid",
+    };
+
+    public static string Label(ViewerColor c) => c switch
+    {
+        ViewerColor.Colors => "Colours",
+        ViewerColor.Gray => "Grey",
+        _ => "Textured",
+    };
+
+    public static string Label(ViewerFaces f) => f switch
+    {
+        ViewerFaces.Front => "Front side only",
+        ViewerFaces.FrontWithBackChecker => "Back faces in magenta",
+        _ => "Both sides",
+    };
+
+    private IAppSettingsStore? Settings => Services.GetService(typeof(IAppSettingsStore)) as IAppSettingsStore;
+
+    private ViewMode _mode = new(ViewerGeometry.Shaded, ViewerColor.Textured, ViewerFaces.Both);
+
+    protected override void OnInitialized()
+    {
+        if (Settings?.Current is { } s) _mode = new ViewMode(s.ViewerGeometry, s.ViewerColor, s.ViewerFaces);
+    }
+
+    private async Task SetModeAsync(ViewMode mode)
+    {
+        _mode = mode;
+        Settings?.Update(s => (s.ViewerGeometry, s.ViewerColor, s.ViewerFaces) = (mode.Geometry, mode.Color, mode.Faces));
+        try
+        {
+            if (_viewer is not null) await _viewer.InvokeVoidAsync("setViewMode", mode.Js);
+        }
+        catch (JSException) { }
+    }
+
     private ElementReference _canvas;
     private IJSObjectReference? _module, _viewer;
     private bool _loading = true;
@@ -66,39 +199,135 @@ else
         if (_viewer is not null && _shown != Rotation) await ApplyRotationAsync();
     }
 
-    private async Task LoadAsync()
+    private List<ModelFormat> _formats = [];
+    private long? _fileId;
+
+    /// <summary>Shows another format of the model (design D13): a new viewer over the aligned variant.</summary>
+    private async Task ShowFormatAsync(long fileId)
+    {
+        if (fileId == _fileId || _loading) return;
+        if (_viewer is not null)
+        {
+            try
+            {
+                await _viewer.InvokeVoidAsync("dispose");
+                await _viewer.DisposeAsync();
+            }
+            catch (JSDisconnectedException) { }
+            _viewer = null;
+        }
+        _loading = true;
+        _error = null;
+        StateHasChanged();
+        await LoadAsync(fileId);
+    }
+
+    private async Task LoadAsync(long? fileId = null)
     {
         try
         {
-            var request = await Previews.ViewerRequestAsync(AssetId);
-            _module = await JS.InvokeAsync<IJSObjectReference>("import", "./_content/AssetManager.Shared/js/modelRenderer.js");
+            // Optional: a page without the processing services (tests) gets "unavailable", as for a missing original.
+            var source = Source ?? throw new InvalidOperationException("3D viewing is not available here.");
+            var request = await source.ViewerRequestAsync(AssetId, fileId, _cts.Token);
+            _module ??= await JS.InvokeAsync<IJSObjectReference>("import", "./_content/AssetManager.Shared/js/modelRenderer.js");
             using var glb = new DotNetStreamReference(new MemoryStream(request.Glb));
             var textures = request.Textures.Select(t => new TextureArg(t.Material, t.Slot, t.Mime, new DotNetStreamReference(new MemoryStream(t.Bytes)))).ToList();
             try
             {
-                _viewer = await _module.InvokeAsync<IJSObjectReference>("createViewer", _canvas, glb, textures, new
+                var viewer = await _module.InvokeAsync<IJSObjectReference>("createViewer", _canvas, glb, textures, new
                 {
                     orientation = new { rotX = Rotation.X, rotY = Rotation.Y, rotZ = Rotation.Z },
                     neutralMaterials = request.NeutralMaterials,
+                    viewMode = _mode.Js,
                 });
+                if (_cts.IsCancellationRequested)
+                {
+                    // Abandoned while JS was building it: free its WebGL context.
+                    await viewer.InvokeVoidAsync("dispose");
+                    await viewer.DisposeAsync();
+                    return;
+                }
+                _viewer = viewer;
                 _shown = Rotation;
+                _formats = [.. request.Formats];
+                _fileId = request.FileId;
+                _atlases = [.. request.Atlases];
+                _atlasShown = [.. request.Atlases.Select(a => a.CurrentFileId)];
             }
             finally
             {
                 foreach (var t in textures) t.stream.Dispose();
             }
         }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            return; // another asset was opened, or the viewer closed: abandoned (spec "Another asset opened meanwhile")
+        }
         catch (OriginalUnavailableException e)
         {
             _missing = e.Missing;
             _error = $"The original is not available ({e.Missing}). Connect the drive or store the asset in the catalog to view it in 3D.";
         }
-        catch (Exception e) when (e is IOException or JSException or InvalidOperationException or ContainerReadException)
+        catch (Exception e) when (e is IOException or JSException or InvalidOperationException or ContainerReadException or InvalidDataException)
         {
             _error = $"The model could not be shown: {e.Message}";
         }
+        if (_cts.IsCancellationRequested) return;
         _loading = false;
         StateHasChanged();
+        if (_viewer is not null) await OnReady.InvokeAsync();
+        else await OnUnavailable.InvokeAsync();
+    }
+
+    private IViewerRequestSource? Source =>
+        Services.GetService(typeof(IViewerRequestSource)) as IViewerRequestSource ?? Services.GetService(typeof(PreviewService)) as IViewerRequestSource;
+
+    private List<AtlasSet> _atlases = [];
+    private List<long> _atlasShown = [];
+    private bool _savingAtlas;
+    private string? _atlasError;
+
+    private static string Name(AtlasSet set, long fileId) => set.Choices.FirstOrDefault(c => c.FileId == fileId)?.Name ?? "";
+
+    /// <summary>Shows another atlas on the model; the asset is not changed (spec "Synty colour variants").</summary>
+    private async Task ShowAtlasAsync(int index, long fileId)
+    {
+        if (_viewer is null || Source is not { } source) return;
+        _atlasError = null;
+        try
+        {
+            var (mime, bytes) = await source.TextureAsync(fileId, _cts.Token);
+            using var stream = new DotNetStreamReference(new MemoryStream(bytes));
+            var set = _atlases[index];
+            await _viewer.InvokeVoidAsync("setTexture", set.Material is null ? Array.Empty<string>() : new[] { set.Material }, stream, mime);
+            _atlasShown[index] = fileId;
+        }
+        catch (Exception e) when (e is OriginalUnavailableException or IOException or JSException or InvalidOperationException)
+        {
+            _atlasError = $"The texture could not be shown: {e.Message}";
+        }
+    }
+
+    /// <summary>"Use for this model": the shown atlas becomes the model's texture and the previews are re-rendered.</summary>
+    private async Task UseAtlasAsync(int index)
+    {
+        if (Services.GetService(typeof(ModelTextureService)) is not ModelTextureService textures) return;
+        _savingAtlas = true;
+        _atlasError = null;
+        try
+        {
+            var set = _atlases[index];
+            await textures.UseAtlasAsync(AssetId, set.Material, _atlasShown[index]);
+            _atlases[index] = set with { CurrentFileId = _atlasShown[index] };
+        }
+        catch (Exception e) when (e is OriginalUnavailableException or IOException or InvalidOperationException)
+        {
+            _atlasError = e.Message;
+        }
+        finally
+        {
+            _savingAtlas = false;
+        }
     }
 
     private async Task ApplyRotationAsync()
@@ -113,6 +342,7 @@ else
 
     public async ValueTask DisposeAsync()
     {
+        _cts.Cancel();
         try
         {
             if (_viewer is not null)

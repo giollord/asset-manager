@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using AssetManager.Core;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
@@ -74,6 +74,90 @@ public class JobQueueTests
         await using var read = c.Db();
         Assert.Equal(2, (await read.Jobs.SingleAsync(j => j.Id == 2, TestContext.Current.CancellationToken)).Attempts);
     }
+
+    /// <summary>A single-instance, non-resuming type (like the catalog backup); a manual request upgrades a pending one.</summary>
+    private sealed class OnceHandler : IJobHandler
+    {
+        public sealed record Payload(bool Manual);
+
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<bool> Ran { get; } = [];
+        public string Type => "test.once";
+        public JobPool Pool => JobPool.Io;
+        public bool SingleInstance => true;
+        public bool ResumeOnStart => false;
+
+        public string MergePendingPayload(string existing, string requested) =>
+            System.Text.Json.JsonSerializer.Deserialize<Payload>(requested, JobJson.Options)!.Manual ? requested : existing;
+
+        public async Task RunAsync(JobContext context, CancellationToken ct)
+        {
+            lock (Ran) Ran.Add(context.Payload<Payload>().Manual);
+            Started.TrySetResult();
+            await Release.Task.WaitAsync(ct);
+        }
+    }
+
+    /// <summary>Design D5, spec "One backup at a time".</summary>
+    [Fact]
+    public async Task Single_instance_types_reuse_the_pending_or_running_job()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        var handler = new OnceHandler();
+        // One Io worker, kept busy, so the next request stays pending.
+        await using var queue = new JobQueue(c.Store, [handler, new CountingHandler("test.block", JobPool.Io)], new ProgressHub());
+        queue.PoolSizes[JobPool.Io] = 1;
+        await queue.StartAsync(Ct);
+
+        var first = await queue.SubmitAsync("test.once", "Back up", new OnceHandler.Payload(false), ct: Ct);
+        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        var again = await queue.SubmitAsync("test.once", "Back up", new OnceHandler.Payload(true), ct: Ct);
+        Assert.True(first.Created);
+        Assert.Equal(new EnqueueResult(first.Id, false), again);
+        Assert.Equal([false], handler.Ran); // the running job keeps its payload
+
+        handler.Release.SetResult();
+        await queue.WaitAsync(first.Id, Ct);
+
+        // Two requests at once still make one job; the manual one upgrades the pending automatic one.
+        var block = await queue.EnqueueAsync("test.block", "block", new CountingHandler.Payload(1, [], DelayMs: 300), ct: Ct);
+        var results = await Task.WhenAll(
+            queue.SubmitAsync("test.once", "Back up", new OnceHandler.Payload(false), ct: Ct),
+            queue.SubmitAsync("test.once", "Back up", new OnceHandler.Payload(false), ct: Ct));
+        Assert.Single(results.Select(r => r.Id).Distinct());
+        Assert.Single(results, r => r.Created);
+        Assert.False((await queue.SubmitAsync("test.once", "Back up now", new OnceHandler.Payload(true), ct: Ct)).Created);
+        await queue.WaitAsync(results[0].Id, Ct);
+        Assert.Equal([false, true], handler.Ran);
+        await queue.WaitAsync(block, Ct);
+    }
+
+    [Fact]
+    public async Task Interrupted_jobs_of_non_resuming_types_end_as_cancelled()
+    {
+        await using var c = await TestCatalog.CreateAsync();
+        await using (var db = c.Db())
+        {
+            db.Jobs.AddRange(
+                new Job { Type = "test.once", Title = "backup", PayloadJson = """{"manual":false}""", State = JobState.Running, CreatedAt = DateTime.UtcNow },
+                new Job { Type = "test.items", Title = "items", PayloadJson = """{"count":1,"fail":[]}""", State = JobState.Running, CreatedAt = DateTime.UtcNow });
+            await db.SaveChangesAsync(Ct);
+        }
+        var once = new OnceHandler();
+        await using var queue = Queue(c, once, new CountingHandler());
+
+        await queue.StartAsync(Ct);
+        await queue.WaitAsync(2, Ct);
+
+        await using var read = c.Db();
+        var backup = await read.Jobs.SingleAsync(j => j.Id == 1, Ct);
+        Assert.Equal((JobState.Cancelled, "interrupted"), (backup.State, backup.Error));
+        Assert.NotNull(backup.FinishedAt);
+        Assert.Empty(once.Ran);
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
     public async Task Interrupted_jobs_wait_for_the_window_but_new_jobs_run_at_once()

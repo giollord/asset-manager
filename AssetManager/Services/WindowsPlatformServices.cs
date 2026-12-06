@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using AssetManager.Core.Platform;
 using WinClipboard = Windows.ApplicationModel.DataTransfer.Clipboard;
 using WinDataPackage = Windows.ApplicationModel.DataTransfer.DataPackage;
@@ -56,6 +56,27 @@ public sealed class WindowsShellService : IShellService
         var psi = new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = false };
         Process.Start(psi);
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// The extension's file type is a shell folder (its ProgID has a CLSID, e.g. CompressedFolder for .zip or Windows
+    /// 11's ArchiveFolder for .7z/.rar): Explorer can show paths inside it (design D16). An archiver's own association
+    /// has no CLSID, so then only the archive file is selected.
+    /// </summary>
+    public bool CanBrowseInto(string extension)
+    {
+        if (string.IsNullOrEmpty(extension)) return false;
+        try
+        {
+            using var type = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(extension);
+            if (type?.GetValue(null) is not string progId || progId.Length == 0) return false;
+            using var clsid = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(progId + "\\CLSID");
+            return clsid?.GetValue(null) is string { Length: > 0 };
+        }
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            return string.Equals(extension, ".zip", StringComparison.OrdinalIgnoreCase);
+        }
     }
 }
 

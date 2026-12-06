@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
 using AssetManager.Core.Platform;
 using AssetManager.Data.Jobs;
@@ -63,6 +63,7 @@ public class CollectionsPageTests : BunitContext
         var page = Render<Collections>();
         string[] Order() => page.FindAll(".tag-row").Select(r => r.GetAttribute("data-tag")!).ToArray();
         page.WaitForAssertion(() => Assert.Equal(3, page.FindAll(".tag-row").Count));
+        PageTitleAssert.TitleInAppBarOnly(page, "Collections");
 
         // Sorted by usage (the default): highest count first, with the counts shown.
         Assert.Equal(["zombie", "medieval", "alpha"], Order());

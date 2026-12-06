@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
@@ -86,6 +86,15 @@ public sealed class JobQueue : IJobQueue, IAsyncDisposable
             List<Job> resume;
             await using (var db = _catalog.CreateDbContext())
             {
+                // Types that must not resume (a backup: the schedule decides again) end as cancelled, "interrupted" (design D5).
+                var noResume = _handlers.Values.Where(h => !h.ResumeOnStart).Select(h => h.Type).ToList();
+                if (noResume.Count > 0)
+                {
+                    var interrupted = await db.Jobs.Where(j => (j.State == JobState.Running || j.State == JobState.Pending) && noResume.Contains(j.Type))
+                        .ExecuteUpdateAsync(s => s.SetProperty(j => j.State, JobState.Cancelled).SetProperty(j => j.Error, "interrupted")
+                            .SetProperty(j => j.FinishedAt, _time.GetUtcNow().UtcDateTime), ct);
+                    if (interrupted > 0) _log.LogInformation("{Count} interrupted jobs that do not resume were cancelled", interrupted);
+                }
                 // A job that was running when the app closed starts over (its handler skips work already done).
                 await db.Jobs.Where(j => j.State == JobState.Running).ExecuteUpdateAsync(s => s.SetProperty(j => j.State, JobState.Pending), ct);
                 resume = await db.Jobs.AsNoTracking().Where(j => j.State == JobState.Pending).OrderBy(j => j.Id).ToListAsync(ct);
@@ -125,14 +134,52 @@ public sealed class JobQueue : IJobQueue, IAsyncDisposable
         _resumed.TrySetResult();
     }
 
-    public async Task<long> EnqueueAsync(string type, string title, object payload, long? parentJobId = null, CancellationToken ct = default)
+    public async Task<long> EnqueueAsync(string type, string title, object payload, long? parentJobId = null, CancellationToken ct = default) =>
+        (await SubmitAsync(type, title, payload, parentJobId, ct)).Id;
+
+    /// <summary>Serializes the check-and-insert of single-instance types, so two requests at once make one job.</summary>
+    private readonly SemaphoreSlim _submitGate = new(1, 1);
+
+    public async Task<EnqueueResult> SubmitAsync(string type, string title, object payload, long? parentJobId = null, CancellationToken ct = default)
     {
-        if (!_handlers.ContainsKey(type)) throw new ArgumentException($"No handler for job type '{type}'.", nameof(type));
+        if (!_handlers.TryGetValue(type, out var handler)) throw new ArgumentException($"No handler for job type '{type}'.", nameof(type));
+        var payloadJson = payload as string ?? JsonSerializer.Serialize(payload, JobJson.Options);
+        if (!handler.SingleInstance) return new EnqueueResult(await InsertAsync(type, title, payloadJson, parentJobId, ct), true);
+
+        await _submitGate.WaitAsync(ct);
+        try
+        {
+            await using (var db = _catalog.CreateDbContext())
+            {
+                var existing = await db.Jobs.Where(j => j.Type == type && (j.State == JobState.Pending || j.State == JobState.Running))
+                    .OrderBy(j => j.Id).FirstOrDefaultAsync(ct);
+                if (existing is not null)
+                {
+                    var merged = handler.MergePendingPayload(existing.PayloadJson, payloadJson);
+                    if (existing.State == JobState.Pending && merged != existing.PayloadJson)
+                    {
+                        // Only while it has not started: the handler reads its payload when it starts.
+                        await db.Jobs.Where(j => j.Id == existing.Id && j.State == JobState.Pending)
+                            .ExecuteUpdateAsync(s => s.SetProperty(j => j.PayloadJson, merged).SetProperty(j => j.Title, title), ct);
+                    }
+                    return new EnqueueResult(existing.Id, false);
+                }
+            }
+            return new EnqueueResult(await InsertAsync(type, title, payloadJson, parentJobId, ct), true);
+        }
+        finally
+        {
+            _submitGate.Release();
+        }
+    }
+
+    private async Task<long> InsertAsync(string type, string title, string payloadJson, long? parentJobId, CancellationToken ct)
+    {
         var job = new Job
         {
             Type = type,
             Title = title,
-            PayloadJson = payload as string ?? JsonSerializer.Serialize(payload, JobJson.Options),
+            PayloadJson = payloadJson,
             State = JobState.Pending,
             CreatedAt = _time.GetUtcNow().UtcDateTime,
             ParentJobId = parentJobId,

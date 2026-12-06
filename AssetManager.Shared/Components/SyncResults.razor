@@ -224,11 +224,7 @@
 
     private async Task StartImportAsync(ImportRequest request, Action? started = null)
     {
-        if (await Imports.AnyRunningAsync())
-        {
-            Snackbar.Add("Wait until the running import is in the catalog, or cancel it, first.", Severity.Warning);
-            return;
-        }
+        // A running import is no obstacle: this one queues behind it (spec "Queued imports reach the catalog in order").
         if (await Ui.RunAsync(() => Imports.StartAsync(request)) is not null)
         {
             started?.Invoke();

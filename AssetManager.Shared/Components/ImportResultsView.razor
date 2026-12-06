@@ -3,14 +3,14 @@
 @inject ImportResultsService Results
 
 @* The import results (spec "Import results"): per source what the commit added or replaced, and the skipped items. *@
-<div id="import-results">
+<div class="import-results">
     @if (_model is null)
     {
         <MudProgressLinear Indeterminate="true" />
     }
     else
     {
-        <MudText Typo="Typo.body2" Class="mud-text-secondary mb-2" id="import-results-summary">
+        <MudText Typo="Typo.body2" Class="mud-text-secondary mb-2 import-results-summary">
             @Count(_model.Assets, "asset") in @Count(_model.Sources.Count(s => s.SourceId != 0), "source")@(_model.Replaced > 0 ? $" · {_model.Replaced} replaced" : "") · @_model.Skipped skipped
         </MudText>
         @foreach (var source in _model.Sources)

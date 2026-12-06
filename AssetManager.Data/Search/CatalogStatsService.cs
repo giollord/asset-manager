@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Search;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -18,7 +18,8 @@ public sealed record CatalogStats(
 
 public sealed record CollectionCount(long Id, string Name, int Count, IReadOnlyList<StatCount> ByType, SearchQuery Query);
 
-public sealed record SourceCount(long Id, string Name, SourceKind Kind, int Count, SearchQuery Query);
+/// <summary>A source with its asset count (nested sources included) and the source it is nested in, if any.</summary>
+public sealed record SourceCount(long Id, string Name, SourceKind Kind, int Count, SearchQuery Query, long? ParentId = null);
 
 public sealed record TagCount(long Id, string Name, int Count, SearchQuery Query);
 
@@ -247,7 +248,7 @@ public sealed class CatalogStatsService : ICatalogStatsService
         // A source's count includes its nested sources, like its Browse filter.
         int Total(long id) => own.GetValueOrDefault(id) + children[id].Sum(Total);
         return sources.OrderBy(s => s.DisplayName)
-            .Select(s => new SourceCount(s.Id, s.DisplayName, s.Kind, Total(s.Id), new SearchQuery { SourceId = s.Id })).ToList();
+            .Select(s => new SourceCount(s.Id, s.DisplayName, s.Kind, Total(s.Id), new SearchQuery { SourceId = s.Id }, s.ParentSourceId)).ToList();
     }
 
     private async Task<IReadOnlyList<TagCount>> ComputeTagsAsync(CancellationToken ct)

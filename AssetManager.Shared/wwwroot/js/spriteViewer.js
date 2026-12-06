@@ -19,6 +19,7 @@ function load(url) {
     return p;
 }
 
+/** Upscaled sheets always keep hard pixels (spec "Small images shown enlarged"); downscaled ones smooth unless pixel art. */
 function setup(canvas, width, height, pixelated) {
     canvas.width = Math.max(1, Math.round(width));
     canvas.height = Math.max(1, Math.round(height));
@@ -35,7 +36,7 @@ export async function overlay(canvas, url, frames, originalWidth, pixelated) {
     const s = img.naturalWidth / Math.max(1, originalWidth);
     // Small previews are drawn larger so thin grid lines stay visible.
     const zoom = Math.max(1, Math.floor(640 / Math.max(img.naturalWidth, img.naturalHeight)));
-    const ctx = setup(canvas, img.naturalWidth * zoom, img.naturalHeight * zoom, pixelated);
+    const ctx = setup(canvas, img.naturalWidth * zoom, img.naturalHeight * zoom, pixelated || zoom > 1);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     ctx.lineWidth = 1;
     ctx.strokeStyle = 'rgba(255, 64, 129, 0.9)';
@@ -51,7 +52,7 @@ export async function play(canvas, url, frames, originalWidth, fps, pixelated, b
     const maxW = Math.max(...frames.map(f => f.w)) * s;
     const maxH = Math.max(...frames.map(f => f.h)) * s;
     const zoom = Math.min(box / maxW, box / maxH);
-    const ctx = setup(canvas, maxW * zoom, maxH * zoom, pixelated);
+    const ctx = setup(canvas, maxW * zoom, maxH * zoom, pixelated || zoom > 1);
     let i = 0;
     const draw = () => {
         const f = frames[i % frames.length];

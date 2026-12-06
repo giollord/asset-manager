@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Nodes;
 using AssetManager.Core.Domain;
 
@@ -12,6 +12,13 @@ public interface IJobProgress
 {
     /// <summary>Starts stage <paramref name="index"/> (0-based) of <paramref name="count"/>; resets done/total and the ETA.</summary>
     void SetStage(string name, int index, int count, long total = 0);
+
+    /// <summary>Starts a stage that resumes with <paramref name="done"/> of <paramref name="total"/> items already processed (a resumed job).</summary>
+    void ResumeStage(string name, int index, int count, long total, long done)
+    {
+        SetStage(name, index, count, total);
+        if (done > 0) Advance(done);
+    }
 
     void SetTotal(long total);
 
@@ -70,8 +77,26 @@ public interface IJobHandler
 
     JobPool Pool { get; }
 
+    /// <summary>At most one job of this type is pending or running; asking for another returns that one (design D5).</summary>
+    bool SingleInstance => false;
+
+    /// <summary>
+    /// Whether a job of this type that was interrupted by closing the app runs again at the next start. When false, it is
+    /// marked cancelled ("interrupted") instead (design D5).
+    /// </summary>
+    bool ResumeOnStart => true;
+
+    /// <summary>
+    /// For <see cref="SingleInstance"/> types: the payload a still pending job gets when another request of the type
+    /// arrives (e.g. a manual backup request upgrades a pending automatic one). The default keeps the existing payload.
+    /// </summary>
+    string MergePendingPayload(string existingPayloadJson, string requestedPayloadJson) => existingPayloadJson;
+
     Task RunAsync(JobContext context, CancellationToken ct);
 }
+
+/// <summary>The job a request ended up with: a new one, or the existing one of a single-instance type.</summary>
+public sealed record EnqueueResult(long Id, bool Created);
 
 /// <summary>A job's live state as the UI sees it.</summary>
 public sealed record JobSnapshot(
@@ -121,6 +146,10 @@ public interface IProgressHub
 public interface IJobQueue
 {
     Task<long> EnqueueAsync(string type, string title, object payload, long? parentJobId = null, CancellationToken ct = default);
+
+    /// <summary>Like <see cref="EnqueueAsync"/>, and says whether a new job was created or an existing single-instance job is reused.</summary>
+    async Task<EnqueueResult> SubmitAsync(string type, string title, object payload, long? parentJobId = null, CancellationToken ct = default) =>
+        new(await EnqueueAsync(type, title, payload, parentJobId, ct), true);
 
     Task CancelAsync(long jobId, CancellationToken ct = default);
 

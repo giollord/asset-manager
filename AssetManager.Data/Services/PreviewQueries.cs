@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace AssetManager.Data.Services;
@@ -59,6 +59,21 @@ public sealed class PreviewQueries(CatalogStore catalog)
         return matches
             ? new TurntableViews(rings, azimuths, Math.Clamp(primary, 0, views.Count - 1), views)
             : new TurntableViews(1, views.Count, Math.Clamp(primary, 0, views.Count - 1), views);
+    }
+
+    /// <summary>
+    /// What a card's hover turntable cycles through (design D10): the ring of the primary view, starting at the primary
+    /// view, so the card turns around the model at the elevation its thumbnail shows. Renders from older settings are one
+    /// ring of all views; an animation clip gives its animated preview.
+    /// </summary>
+    public async Task<IReadOnlyList<PreviewData>> CardRingAsync(long assetId, int rings, int azimuths, int primary, CancellationToken ct = default)
+    {
+        var turntable = await ModelTurntableAsync(assetId, rings, azimuths, primary, ct);
+        if (turntable is null) return await ModelViewsAsync(assetId, ct);
+        var ring = turntable.Primary / turntable.Azimuths;
+        var start = turntable.Primary % turntable.Azimuths;
+        return Enumerable.Range(0, turntable.Azimuths)
+            .Select(i => turntable.Views[ring * turntable.Azimuths + (start + i) % turntable.Azimuths]).ToList();
     }
 
     /// <summary>The stored audio preview clip.</summary>

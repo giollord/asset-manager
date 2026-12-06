@@ -1,4 +1,4 @@
-using AngleSharp.Dom;
+﻿using AngleSharp.Dom;
 using AssetManager.Core.Platform;
 using AssetManager.Core.Settings;
 using AssetManager.Shared;
@@ -52,6 +52,7 @@ public class SettingsPageTests : BunitContext, IAsyncLifetime
         Render<MudBlazor.MudPopoverProvider>();
         var page = Render<Settings>();
         page.WaitForAssertion(() => Assert.Equal(SettingsSection.All.Count, page.FindAll(".settings-section").Count));
+        PageTitleAssert.TitleInAppBarOnly(page, "Settings");
         return page;
     }
 

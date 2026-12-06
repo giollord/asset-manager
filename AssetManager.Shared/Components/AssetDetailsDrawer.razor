@@ -1,4 +1,4 @@
-@using AssetManager.Core.Domain
+﻿@using AssetManager.Core.Domain
 @using AssetManager.Core.Jobs
 @using AssetManager.Core.Platform
 @using AssetManager.Core.Search
@@ -16,6 +16,8 @@
 @inject NavigationManager Nav
 @inject AssetManager.Data.CatalogStore Catalog
 @inject IDialogService Dialogs
+@inject IServiceProvider Services
+@inject IJSRuntime JS
 
 @* The asset details (spec "Asset details"): previews, metadata, tags, license, provenance, edits and orientation. *@
 <MudDrawer Open="AssetId is not null" OpenChanged="OnOpenChanged" Anchor="Anchor.End" Variant="DrawerVariant.Temporary" Width="560px"
@@ -58,19 +60,35 @@
 
             @* ---- previews ---- *@
             <div class="mt-3">
-                @if (a.Type is AssetType.Model3D or AssetType.Animation && (_showViewer || _rotation != _savedRotation))
+                @if (a.Type == AssetType.Model3D)
                 {
-                    @* An unsaved rotation is not in the stored renders, so only a saved one falls back to them (design D18). *@
-                    <ModelViewer AssetId="a.Id" Rotation="_rotation" FallbackToRenders="_rotation == _savedRotation" />
+                    @* Design D15: the renders show at once; the live viewer loads out of sight and takes over when it is
+                       ready, unless the user is already turning the renders. An unsaved rotation is not in the stored
+                       renders, so it always shows the live viewer, which then does not fall back to them (design D18). *@
+                    var live = _showViewer || _rotation != _savedRotation || _d.Views.Count == 0;
+                    @if (_d.Views.Count > 0)
+                    {
+                        <div style="@(live ? "display: none" : "")" @onpointerdown="OnRendersTouched" @onkeydown="OnRendersTouched" id="details-renders">
+                            <ModelTurntable AssetId="a.Id" Version="RendersVersion" Id="details-turntable" />
+                        </div>
+                    }
+                    @if (_liveState != LiveState.Unavailable || live)
+                    {
+                        <div style="@(live ? "" : "display: none")" id="details-live">
+                            <ModelViewer @key="a.Id" AssetId="a.Id" Rotation="_rotation" FallbackToRenders="_rotation == _savedRotation" Background="!live"
+                                         OnReady="() => OnLiveReady(a.Id)" OnUnavailable="() => OnLiveUnavailable(a.Id)" />
+                        </div>
+                    }
                 }
-                else if (a.Type == AssetType.Model3D && _d.Views.Count > 0)
+                else if (a.Type == AssetType.Animation && (_showViewer || _rotation != _savedRotation))
                 {
-                    <ModelTurntable AssetId="a.Id" Version="RendersVersion" Id="details-turntable" />
+                    <ModelViewer AssetId="a.Id" Rotation="_rotation" FallbackToRenders="_rotation == _savedRotation" />
                 }
                 else if (_d.Views.Count > 0)
                 {
                     <div class="preview-surface" style="height: 320px; display: flex; align-items: center; justify-content: center; border-radius: 4px">
-                        <img src="@_d.Views[Math.Min(_view, _d.Views.Count - 1)].DataUrl" alt="@a.Name" style="max-width: 100%; max-height: 320px; object-fit: contain" id="details-preview" />
+                        @{ var shown = _d.Views[Math.Min(_view, _d.Views.Count - 1)].DataUrl; }
+                        <img src="@shown" alt="@a.Name" class="@AssetManager.Shared.Services.PreviewImage.Class(shown, 528, 320)" id="details-preview" />
                     </div>
                     @if (_d.Views.Count > 1)
                     {
@@ -78,7 +96,7 @@
                             @for (var i = 0; i < _d.Views.Count; i++)
                             {
                                 var index = i;
-                                <img src="@_d.Views[i].DataUrl" class="preview-surface" @onclick="() => _view = index"
+                                <img src="@_d.Views[i].DataUrl" class="preview-surface @(AssetManager.Shared.Services.PreviewImage.Class(_d.Views[i].DataUrl, 48, 48) == AssetManager.Shared.Services.PreviewImage.Pixelated ? "preview-pixelated" : "")" @onclick="() => _view = index"
                                      style="height: 48px; cursor: pointer; border-radius: 2px; outline: @(index == _view ? "2px solid var(--mud-palette-primary)" : "none")" />
                             }
                         </div>
@@ -121,16 +139,21 @@
                             @if (a.OrientationUncertain) { <MudChip T="string" Size="Size.Small" Color="Color.Warning">uncertain</MudChip> }
                             else if (!a.OrientationVerified) { <MudChip T="string" Size="Size.Small">not verified</MudChip> }
                         </MudText>
-                        <MudButton Size="Size.Small" Variant="Variant.Text" OnClick="() => _showViewer = !_showViewer" id="details-3d" Disabled="_rotation != _savedRotation"
+                        <MudButton Size="Size.Small" Variant="Variant.Text" OnClick="() => _showViewer = !_showViewer" id="details-3d"
+                                   Disabled="@(_rotation != _savedRotation || (a.Type == AssetType.Model3D && _liveState != LiveState.Ready))"
+                                   title="@(a.Type != AssetType.Model3D ? null : _liveState switch { LiveState.Loading => "Loading the 3D model…", LiveState.Unavailable => "The original is not available", _ => null })"
                                    StartIcon="@(_showViewer ? Icons.Material.Filled.Image : Icons.Material.Filled.ViewInAr)">@(_showViewer ? "Renders" : "3D view")</MudButton>
                     </MudStack>
                     <MudStack Row="true" Spacing="1" AlignItems="AlignItems.Center" Wrap="Wrap.Wrap" Class="mt-1">
+                        <AxesIndicator Rotation="_rotation" />
                         @foreach (var axis in new[] { 'X', 'Y', 'Z' })
                         {
                             var ax = axis;
+                            @* The axis colours of the indicator (MudBlazor's palette has no red/green/blue axis colours, design D11). *@
+                            var color = $"color: {AxesIndicator.Colors[ax]}; border-color: {AxesIndicator.Colors[ax]}";
                             <MudButtonGroup Size="Size.Small" Variant="Variant.Outlined">
-                                <MudButton OnClick="() => Rotate(ax, -90)" Class="@($"rotate-{ax}-minus")" title="@($"Rotate −90° about {ax}")">@ax −90°</MudButton>
-                                <MudButton OnClick="() => Rotate(ax, 90)" Class="@($"rotate-{ax}-plus")" title="@($"Rotate +90° about {ax}")">+90°</MudButton>
+                                <MudButton OnClick="() => Rotate(ax, -90)" Class="@($"rotate-{ax}-minus")" Style="@color" title="@($"Rotate −90° about {ax}")">@ax −90°</MudButton>
+                                <MudButton OnClick="() => Rotate(ax, 90)" Class="@($"rotate-{ax}-plus")" Style="@color" title="@($"Rotate +90° about {ax}")">+90°</MudButton>
                             </MudButtonGroup>
                         }
                     </MudStack>
@@ -229,13 +252,32 @@
                     <MudLink Typo="Typo.body2" Class="selectable" OnClick="() => BrowseSource(long.Parse(item.Href!))">@item.Text</MudLink>
                 </ItemTemplate>
             </MudBreadcrumbs>
+            @* Specs "Show in Explorer" and "Copy the full path" (design D16). *@
+            <MudStack Row="true" Spacing="1" Class="mt-1">
+                <MudButton Size="Size.Small" Variant="Variant.Text" StartIcon="@Icons.Material.Filled.FolderOpen" id="details-reveal"
+                           Disabled="_reveal is null" OnClick="RevealAsync" title="@(_reveal is null ? RevealActions.DriveNotAttached : _reveal)">Show in Explorer</MudButton>
+                <MudButton Size="Size.Small" Variant="Variant.Text" StartIcon="@Icons.Material.Filled.Link" id="details-copy-path" OnClick="CopyPathAsync">Copy path</MudButton>
+                @if (_reveal is null && _revealChecked)
+                {
+                    <MudText Typo="Typo.caption" Class="mud-text-secondary align-self-center" id="details-reveal-note">@RevealActions.DriveNotAttached</MudText>
+                }
+            </MudStack>
+            @if (a.Files.Any(f => f.Role == FileRole.Variant))
+            {
+                @* Spec model-variants "One set of metadata": one asset, every format listed. *@
+                <MudText Typo="Typo.body2" Class="mt-1" id="details-formats">
+                    Formats: @string.Join(" · ", a.Files.Where(f => f.Role is FileRole.Primary or FileRole.Variant).OrderBy(f => f.Role)
+                                 .Select(f => Format(f) + (f.Role == FileRole.Primary ? " (shown)" : "")))
+                </MudText>
+            }
             <MudSimpleTable Dense="true" Elevation="0" Class="mt-1" id="details-files">
                 <tbody>
-                    @foreach (var f in a.Files.OrderBy(f => f.Role))
+                    @foreach (var f in a.Files.OrderBy(f => f.Role == FileRole.Primary ? 0 : f.Role == FileRole.Variant || f.VariantOfFileId is not null ? 2 : 1)
+                                 .ThenBy(f => f.VariantOfFileId ?? (f.Role == FileRole.Variant ? f.Id : 0)).ThenBy(f => f.Role == FileRole.Variant ? 0 : 1))
                     {
-                        <tr>
+                        <tr class="@($"details-file details-file-{f.Role.ToString().ToLowerInvariant()}")">
                             <td style="word-break: break-all"><MudText Typo="Typo.caption" Class="selectable">@(f.RelativePath.Length > 0 ? f.RelativePath : f.FileName)</MudText></td>
-                            <td><MudText Typo="Typo.caption">@f.Role</MudText></td>
+                            <td><MudText Typo="Typo.caption">@RoleLabel(a, f)</MudText></td>
                             <td style="white-space: nowrap"><MudText Typo="Typo.caption">@Pages.Dashboard.Bytes(f.Size)</MudText></td>
                         </tr>
                     }
@@ -277,6 +319,39 @@
     private int RendersVersion => _d is null ? 0 : _d.Views.Aggregate(_d.Views.Count, (h, v) => HashCode.Combine(h, v.Bytes.Length));
     private int _view;
     private bool _showViewer;
+
+    private static string Format(AssetFile f) => f.Extension.TrimStart('.').ToUpperInvariant();
+
+    /// <summary>"Primary", "Variant (OBJ)", "Companion", or "Companion of OBJ" for a variant's own files (design D13).</summary>
+    private static string RoleLabel(Asset a, AssetFile f) => f switch
+    {
+        { Role: FileRole.Variant } => $"Variant ({Format(f)})",
+        { VariantOfFileId: { } v } when a.Files.FirstOrDefault(x => x.Id == v) is { } variant => $"Companion of {Format(variant)}",
+        _ => f.Role.ToString(),
+    };
+
+    /// <summary>The background load of the live viewer for the open model (design D15).</summary>
+    private enum LiveState { Loading, Ready, Unavailable }
+
+    private LiveState _liveState;
+
+    /// <summary>The user has pressed on or keyed in the renders: the live viewer must not take them away.</summary>
+    private bool _rendersTouched;
+
+    private void OnRendersTouched() => _rendersTouched = true;
+
+    private void OnLiveReady(long assetId)
+    {
+        if (assetId != AssetId) return; // a model opened earlier
+        _liveState = LiveState.Ready;
+        if (!_rendersTouched) _showViewer = true;
+    }
+
+    private void OnLiveUnavailable(long assetId)
+    {
+        if (assetId != AssetId) return;
+        _liveState = LiveState.Unavailable;
+    }
     private string? _clip;
     private EditModel? _edit;
     private (int X, int Y, int Z) _rotation, _savedRotation;
@@ -293,6 +368,8 @@
         _d = null;
         _view = 0;
         _showViewer = false;
+        _liveState = LiveState.Loading;
+        _rendersTouched = false;
         _clip = null;
         _edit = null;
         if (AssetId is not null) await LoadAsync();
@@ -316,7 +393,23 @@
         var o = _d.Asset.Model?.Orientation;
         _savedRotation = _rotation = (o?.RotX ?? 0, o?.RotY ?? 0, o?.RotZ ?? 0);
         _chain = _d.SourceChain.Select(s => new BreadcrumbItem(s.DisplayName, s.Id.ToString())).ToList();
+        _reveal = await RevealActions.TargetAsync(Services, id);
+        _revealChecked = true;
     }
+
+    private string? _reveal;
+    private bool _revealChecked;
+
+    private Task RevealAsync() => _reveal is { } path ? Ui.RunAsync(() => RevealActions.RevealAsync(Services, path)) : Task.CompletedTask;
+
+    private Task CopyPathAsync() => Ui.RunAsync(async () =>
+    {
+        var path = await RevealActions.FullPathAsync(Services, AssetId!.Value)
+                   ?? throw new InvalidOperationException("The file's path is not known: its drive was never attached here.");
+        var module = await JS.InvokeAsync<IJSObjectReference>("import", "./_content/AssetManager.Shared/js/browse.js");
+        if (!await module.InvokeAsync<bool>("copyText", path)) throw new InvalidOperationException("The path could not be copied to the clipboard.");
+        return path;
+    }, "Path copied.");
 
     private void OnCatalogChanged() => InvokeAsync(async () =>
     {

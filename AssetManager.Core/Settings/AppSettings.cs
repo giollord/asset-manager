@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace AssetManager.Core.Settings;
@@ -9,6 +9,15 @@ public enum AiAcceleration { Auto, Gpu, Cpu }
 
 /// <summary>When an automatic catalog backup is made at startup (spec "Backup schedule and retention").</summary>
 public enum BackupSchedule { Off, Daily, Weekly }
+
+/// <summary>3D viewer geometry mode (spec model-viewer "View modes", design D11).</summary>
+public enum ViewerGeometry { Shaded, ShadedWireframe, Wireframe }
+
+/// <summary>3D viewer surface colour: the file's textures, its material colours only, or plain grey.</summary>
+public enum ViewerColor { Textured, Colors, Gray }
+
+/// <summary>3D viewer face mode: both sides, front faces only, or front faces with a magenta checker on the back faces.</summary>
+public enum ViewerFaces { Both, Front, FrontWithBackChecker }
 
 /// <summary>
 /// App-level settings that cannot live inside the catalog (the catalog path itself, theme, model paths).
@@ -104,6 +113,13 @@ public sealed class AppSettings
 
     /// <summary>The newest version a notification was shown for, so each new version is announced once.</summary>
     public string? LastSeenVersion { get; set; }
+
+    /// <summary>The 3D viewer's last view modes, kept for the next model (design D11).</summary>
+    public ViewerGeometry ViewerGeometry { get; set; } = ViewerGeometry.Shaded;
+
+    public ViewerColor ViewerColor { get; set; } = ViewerColor.Textured;
+
+    public ViewerFaces ViewerFaces { get; set; } = ViewerFaces.Both;
 }
 
 /// <summary>

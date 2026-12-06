@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using AssetManager.Core.Domain;
 using AssetManager.Processing.Export;
 using AssetManager.Processing.Import;
@@ -28,6 +28,23 @@ public class AssetExporterTests
         await kit.CatalogAsync(new ImportRequest([package], Depth: AiDepth.None));
         await using var db = kit.Catalog.Db();
         return await db.Assets.OrderBy(a => a.Name).Select(a => a.Id).ToListAsync(Ct);
+    }
+
+    /// <summary>Spec model-variants "Extract all formats": every format, each with its companions.</summary>
+    [Fact]
+    public async Task Extract_writes_every_format_of_a_model()
+    {
+        await using var kit = await ImportKit.CreateAsync();
+        AssetManager.Tests.Import.FormatVariantTests.KenneyPack(kit.Catalog.Dir, "Roads", "house_type10");
+        await kit.CatalogAsync(new ImportRequest([Path.Combine(kit.Catalog.Dir.Path, "Roads")], Depth: AiDepth.None));
+        long id;
+        await using (var db = kit.Catalog.Db()) id = await db.Assets.Where(a => a.Type == AssetType.Model3D).Select(a => a.Id).SingleAsync(Ct);
+        var target = Path.Combine(kit.Catalog.Dir.Path, "Out");
+
+        var result = await new AssetExporter(kit.Store, kit.Processing.Resolver).ExtractAsync([id], new ExportOptions(target, PreserveStructure: false), ct: Ct);
+
+        Assert.Empty(result.Unavailable);
+        Assert.Equal(["house_type10.fbx", "house_type10.glb", "house_type10.mtl", "house_type10.obj"], Directory.GetFiles(target).Select(Path.GetFileName).Order().ToArray());
     }
 
     [Fact]

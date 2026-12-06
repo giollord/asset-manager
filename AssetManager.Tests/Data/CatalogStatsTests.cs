@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Search;
 using AssetManager.Data.Search;
@@ -166,7 +166,7 @@ public class CatalogStatsTests
     {
         await using var c = await TestCatalog.CreateAsync();
         var outer = await TestData.SourceAsync(c, 2, s => s.DisplayName = "Folder");
-        await TestData.SourceAsync(c, 3, s => { s.DisplayName = "Inner"; s.ParentSourceId = outer.Id; });
+        var inner = await TestData.SourceAsync(c, 3, s => { s.DisplayName = "Inner"; s.ParentSourceId = outer.Id; });
         await using (var db = c.Db())
         {
             db.Previews.Add(new PreviewBlob { AssetId = outer.Assets[0].Id, Kind = PreviewKind.Thumbnail, Mime = "image/webp", Bytes = new byte[200_000] });
@@ -178,6 +178,43 @@ public class CatalogStatsTests
         Assert.InRange(size.Previews, 200_000, 300_000);
         Assert.Equal(size.Total, size.Previews + size.StoredOriginals + size.Other);
         Assert.Equal([("Folder", 5), ("Inner", 3)], (await stats.SourcesAsync(Ct)).Select(s => (s.Name, s.Count)));
+        // The tree on the Sources page and the Browse filter need the nesting (spec "Sources as a tree").
+        Assert.Equal([(outer.Id, (long?)null), (inner.Id, outer.Id)], (await stats.SourcesAsync(Ct)).Select(s => (s.Id, s.ParentId)));
+    }
+}
+
+public class SourceTreeTests
+{
+    private static SourceCount S(long id, string name, long? parent = null) =>
+        new(id, name, AssetManager.Core.Domain.SourceKind.Folder, 1, new AssetManager.Core.Search.SearchQuery { SourceId = id }, parent);
+
+    [Fact]
+    public void Nested_sources_follow_their_parent_and_get_path_labels()
+    {
+        // Four Kenney packs, each with a nested "Unity Sample" (the live catalog's case).
+        var sources = new[]
+        {
+            S(1, "kenney_farm"), S(2, "kenney_dungeon"), S(10, "Unity Sample", 1), S(11, "Unity Sample", 2), S(12, "Tiles", 10),
+        };
+
+        var nodes = SourceTree.Flatten(sources);
+
+        Assert.Equal([2L, 11, 1, 10, 12], nodes.Select(n => n.Source.Id));
+        Assert.Equal([0, 1, 0, 1, 2], nodes.Select(n => n.Depth));
+        Assert.Equal(["kenney_dungeon", "kenney_dungeon › Unity Sample", "kenney_farm", "kenney_farm › Unity Sample", "kenney_farm › Unity Sample › Tiles"],
+            nodes.Select(n => n.PathLabel));
+        Assert.Equal([true, false, true, true, false], nodes.Select(n => n.HasChildren));
+        Assert.Equal(nodes.Count, nodes.Select(n => n.PathLabel).Distinct().Count());
+        Assert.Equal([1L, 10], SourceTree.AncestorIds(sources, 12));
+        Assert.Empty(SourceTree.AncestorIds(sources, 1));
+    }
+
+    [Fact]
+    public void Orphans_and_cycles_are_still_listed()
+    {
+        var nodes = SourceTree.Flatten([S(1, "a", 99), S(2, "b", 3), S(3, "c", 2)]);
+        Assert.Equal(3, nodes.Count);
+        Assert.Equal(0, nodes.Single(n => n.Source.Id == 1).Depth);
     }
 }
 

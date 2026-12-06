@@ -1,5 +1,6 @@
-@inject IJSRuntime JS
+﻿@inject IJSRuntime JS
 @inject ISnackbar Snackbar
+@inject IServiceProvider Services
 
 @* The asset card context menu (spec "Asset card context menu", design D17). One instance on Browse: it opens at the
    pointer, or at a card for the keyboard, acts on the asset it was opened for and never changes the selection. It
@@ -29,6 +30,22 @@
             <MudIcon Icon="@Icons.Material.Filled.ContentCopy" Size="Size.Small" />
             <span>Copy name</span>
         </button>
+        @* Spec "Show in Explorer" / "Copy the full path" (design D16). *@
+        <button type="button" role="menuitem" class="asset-menu-item asset-menu-reveal" disabled="@(_reveal is null)"
+                aria-disabled="@(_reveal is null ? "true" : "false")" @onclick="RevealAsync">
+            <MudIcon Icon="@Icons.Material.Filled.FolderOpen" Size="Size.Small" />
+            <span>
+                Show in Explorer
+                @if (_reveal is null)
+                {
+                    <span class="asset-menu-reason mud-text-secondary">@(_revealChecked ? RevealActions.DriveNotAttached : "Checking the drive…")</span>
+                }
+            </span>
+        </button>
+        <button type="button" role="menuitem" class="asset-menu-item asset-menu-copy-path" @onclick="CopyPathAsync">
+            <MudIcon Icon="@Icons.Material.Filled.Link" Size="Size.Small" />
+            <span>Copy path</span>
+        </button>
     </MudPaper>
 }
 
@@ -53,11 +70,19 @@
     public long? AssetId => _target?.Id;
 
     /// <summary>Opens the menu for <paramref name="target"/> with its top-left corner at the viewport point.</summary>
-    public Task ShowAsync(Target target, double x, double y) => InvokeAsync(() =>
+    public Task ShowAsync(Target target, double x, double y) => InvokeAsync(async () =>
     {
         (_target, _x, _y, _focusFirst) = (target, x, y, true);
+        (_reveal, _revealChecked) = (null, false);
+        StateHasChanged();
+        var reveal = await RevealActions.TargetAsync(Services, target.Id);
+        if (_target?.Id != target.Id) return; // closed or reopened for another card meanwhile
+        (_reveal, _revealChecked) = (reveal, true);
         StateHasChanged();
     });
+
+    private string? _reveal;
+    private bool _revealChecked;
 
     public void Close()
     {
@@ -115,6 +140,44 @@
         if (SimilarReason(t) is not null) return;
         Close();
         await OnFindSimilar.InvokeAsync(t.Id);
+    }
+
+    private async Task RevealAsync()
+    {
+        if (_reveal is not { } path) return;
+        Close();
+        try
+        {
+            await RevealActions.RevealAsync(Services, path);
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            Snackbar.Add($"Explorer could not be opened: {e.Message}", Severity.Warning);
+        }
+    }
+
+    private async Task CopyPathAsync()
+    {
+        var t = _target!;
+        Close();
+        var path = await RevealActions.FullPathAsync(Services, t.Id);
+        if (path is null)
+        {
+            Snackbar.Add("The file's path is not known: its drive was never attached here.", Severity.Warning);
+            return;
+        }
+        await CopyTextAsync(path, $"Copied {path}");
+    }
+
+    private async Task CopyTextAsync(string text, string done)
+    {
+        try
+        {
+            _module ??= await JS.InvokeAsync<IJSObjectReference>("import", "./_content/AssetManager.Shared/js/browse.js");
+            if (await _module.InvokeAsync<bool>("copyText", text)) Snackbar.Add(done, Severity.Success);
+            else Snackbar.Add("The text could not be copied to the clipboard.", Severity.Warning);
+        }
+        catch (JSException) { Snackbar.Add("The text could not be copied to the clipboard.", Severity.Warning); }
     }
 
     private async Task CopyNameAsync()
