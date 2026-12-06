@@ -11,3 +11,9 @@ export function scrollContentToTop() {
 export function scrollIntoView(id) {
     document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
 }
+
+// Scrolls an element (the selected row of the Sources tree) into view inside its own scroll container, without moving
+// the page when it is already visible.
+export function scrollSelectedIntoView(selector) {
+    document.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
+}

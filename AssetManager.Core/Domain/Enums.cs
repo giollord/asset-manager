@@ -1,4 +1,4 @@
-namespace AssetManager.Core.Domain;
+﻿namespace AssetManager.Core.Domain;
 
 public enum AssetType
 {
@@ -21,7 +21,13 @@ public enum AssetType
 
 public enum SourceKind { File, Folder, Archive, UnityPackage }
 
-public enum FileRole { Primary, Companion }
+public enum FileRole
+{
+    Primary,
+    Companion,
+    /// <summary>The same 3D model in another file format (spec model-variants, design D13); its companions point at it.</summary>
+    Variant,
+}
 
 /// <summary>How a companion texture was attached to its model (design D20).</summary>
 public enum CompanionOrigin

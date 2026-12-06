@@ -1,4 +1,4 @@
-using AssetManager.AI.Enrichment;
+﻿using AssetManager.AI.Enrichment;
 using AssetManager.AI.Runtime;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
@@ -79,10 +79,87 @@ public class AiQueueTests
         Assert.Equal(5000, status.Pending);
         Assert.InRange(status.ItemsPerMinute, 9.9, 10.1); // measured over the last 5 minutes only
         Assert.InRange(status.TimeToDrain!.Value.TotalMinutes, 495, 505);
-        Assert.Equal((76, 4), (status.Completed, status.Failed));
+        Assert.Equal(5000, status.WithoutJob); // no AI job covers them
 
         queue.ResetRun();
-        Assert.Equal((0, 0, 0d), ((await queue.StatusAsync(TestContext.Current.CancellationToken)).Completed, queue.ItemsPerMinute > 0 ? 1 : 0, queue.ItemsPerMinute));
+        Assert.Equal(0d, queue.ItemsPerMinute);
+    }
+
+    private static Job EnrichJob(long[] ids, JobState state, long done, long total, int errors, string? stage = AiQueue.ItemStage) => new()
+    {
+        Type = AssetManager.Processing.Jobs.JobTypes.Enrich, Title = $"AI enrichment of {ids.Length} assets", State = state,
+        CreatedAt = DateTime.UtcNow.AddHours(-2), StartedAt = state == JobState.Pending ? null : DateTime.UtcNow.AddHours(-2),
+        FinishedAt = state is JobState.Pending or JobState.Running ? null : DateTime.UtcNow.AddMinutes(-1),
+        PayloadJson = System.Text.Json.JsonSerializer.Serialize(new AssetManager.Processing.Import.EnrichPayload(ids), JobJson.Options),
+        Stage = stage, StageCount = 1, Done = done, Total = total, Errors = errors,
+    };
+
+    /// <summary>Spec job-progress "Queue matches the job" and "Numbers after a restart" (design D7), scaled down 100×.</summary>
+    [Fact]
+    public async Task Queue_matches_the_job_and_survives_a_restart()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var c = await TestCatalog.CreateAsync();
+        long[] ids;
+        await using (var db = c.Db())
+        {
+            // A job of 573 assets with 385 done and 2 failed: 383 enriched, 2 failed, 188 still pending.
+            var source = new Source { DisplayName = "big pack" };
+            for (var i = 0; i < 573; i++)
+                source.Assets.Add(new Asset { Name = $"a{i}", AiStatus = i < 383 ? AiStatus.Enriched : i < 385 ? AiStatus.Failed : AiStatus.Pending });
+            db.Add(source);
+            await db.SaveChangesAsync(ct);
+            ids = source.Assets.Select(a => a.Id).ToArray();
+            db.Jobs.Add(EnrichJob(ids, JobState.Running, 385, 573, 2));
+            await db.SaveChangesAsync(ct);
+        }
+
+        // Read from the persisted job, as right after a restart (no live progress yet).
+        var (queue, jobs, runtime) = Create(c);
+        await using var _ = jobs;
+        await using var __ = runtime;
+        var status = await queue.StatusAsync(ct);
+
+        Assert.Equal((188, 383, 2, 0), (status.Pending, status.Completed, status.Failed, status.WithoutJob));
+        var job = Assert.Single(await jobs.HistoryAsync(ct: ct));
+        Assert.Equal((385L, 573L), (job.Done, job.Total)); // the Jobs page counts the failed ones as processed
+        Assert.Equal(job.Total - job.Done, status.Pending);
+    }
+
+    /// <summary>Spec "Leftover pending assets", "Clear"; a queued job covers its own assets.</summary>
+    [Fact]
+    public async Task Pending_assets_without_a_job_are_counted_and_cleared()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var c = await TestCatalog.CreateAsync();
+        long[] queued;
+        await using (var db = c.Db())
+        {
+            var source = new Source { DisplayName = "p" };
+            for (var i = 0; i < 40; i++) source.Assets.Add(new Asset { Name = $"a{i}", AiStatus = AiStatus.Pending });
+            db.Add(source);
+            await db.SaveChangesAsync(ct);
+            queued = source.Assets.Take(10).Select(a => a.Id).ToArray();
+            db.Jobs.Add(EnrichJob(queued, JobState.Pending, 0, 0, 0, stage: null));
+            // An old finished job does not cover anything any more.
+            db.Jobs.Add(EnrichJob(source.Assets.Skip(10).Select(a => a.Id).ToArray(), JobState.Cancelled, 0, 30, 0));
+            await db.SaveChangesAsync(ct);
+        }
+        var (queue, jobs, runtime) = Create(c);
+        await using var _ = jobs;
+        await using var __ = runtime;
+
+        var status = await queue.StatusAsync(ct);
+        Assert.Equal((40, 30), (status.Pending, status.WithoutJob));
+        Assert.Equal(30, (await queue.WithoutJobAsync(ct)).Count);
+        Assert.DoesNotContain(queued[0], await queue.WithoutJobAsync(ct));
+
+        Assert.Equal(30, await queue.ClearWithoutJobAsync(ct));
+
+        status = await queue.StatusAsync(ct);
+        Assert.Equal((10, 0), (status.Pending, status.WithoutJob));
+        await using var read = c.Db();
+        Assert.Equal(30, await read.Assets.CountAsync(a => a.AiStatus == AiStatus.NotEnriched, ct));
     }
 
     [Fact]

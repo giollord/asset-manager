@@ -1,4 +1,5 @@
 ﻿@inherits LayoutComponentBase
+@using Microsoft.AspNetCore.Components.Sections
 @implements IDisposable
 @inject IAppSettingsStore Settings
 @inject AppStartup Startup
@@ -26,7 +27,9 @@
     <MudAppBar Elevation="1" Dense="true" Style="@AppBarStyle">
         <MudIconButton Icon="@Icons.Material.Filled.Menu" Color="Color.Inherit" Edge="Edge.Start" OnClick="() => _drawerOpen = !_drawerOpen" aria-label="Toggle navigation" />
         <img src="_content/AssetManager.Shared/logo-mark.svg" alt="" width="28" height="28" class="ml-2" />
-        <MudText Typo="Typo.h6" Class="ml-2">Asset Manager</MudText>
+        <MudText Typo="Typo.h6" Class="ml-2 app-title" id="app-title">
+            Asset Manager<span class="app-title-page"><span class="app-title-separator"> / </span><SectionOutlet SectionName="@AppPageTitle.SectionName" /></span>
+        </MudText>
         <MudSpacer />
         <JobsIndicator />
     </MudAppBar>

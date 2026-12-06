@@ -21,11 +21,10 @@
 @inject UiActions Ui
 @inject NavigationManager Nav
 
-<PageTitle>Collections</PageTitle>
+<AppPageTitle Title="Collections" />
 
 <AssetDetailsDrawer AssetId="_details" OnClose="() => _details = null" />
 
-<MudText Typo="Typo.h4" GutterBottom="true">Collections</MudText>
 
 <MudTabs @bind-ActivePanelIndex="_tab" Elevation="0" PanelClass="pt-3" id="collections-tabs">
     <MudTabPanel Text="Collections">

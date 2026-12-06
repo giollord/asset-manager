@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Data;
 using ImageMagick;
 using Microsoft.EntityFrameworkCore;
@@ -34,7 +34,7 @@ public sealed class ModelTextureService(CatalogStore catalog, ILocationResolver 
         await using var db = catalog.CreateDbContext();
         var asset = await db.AllAssets.AsNoTracking().Include(a => a.Files).ThenInclude(f => f.Stored).FirstAsync(a => a.Id == assetId, ct);
         var rows = new List<ModelTextureRow>();
-        foreach (var f in asset.Files.Where(f => f.Role == FileRole.Companion && ModelHandler.IsTextureExtension(f.Extension))
+        foreach (var f in asset.Files.Where(f => f.OfPrimary && ModelHandler.IsTextureExtension(f.Extension))
                      .OrderBy(f => f.Material).ThenBy(f => f.Slot == "map" ? 0 : 1).ThenBy(f => f.FileName))
             rows.Add(new ModelTextureRow(f.Id, f.Material, f.Slot, f.FileName, f.RelativePath.Replace('\\', '/'), f.Origin, await ThumbnailAsync(f, ct)));
         return new ModelTexturesView(rows, asset.Model?.TextureSuggestions ?? [], asset.UserEdited.HasFlag(EditedFields.Textures));
@@ -113,6 +113,32 @@ public sealed class ModelTextureService(CatalogStore catalog, ILocationResolver 
         {
             var asset = await db.AllAssets.FirstAsync(a => a.Id == assetId, ct);
             await matcher.AttachAsync(asset, material, fileId, CompanionOrigin.User, null, ct);
+            asset.UserEdited |= EditedFields.Textures;
+            await db.SaveChangesAsync(ct);
+        }
+        await RerenderAsync(assetId, ct);
+    }
+
+    /// <summary>
+    /// "Use for this model" on an atlas picked in the viewer (spec "Keep the chosen atlas"): the user's texture for
+    /// <paramref name="material"/>, or, when null, in place of the base colour claimed for every material.
+    /// </summary>
+    public async Task UseAtlasAsync(long assetId, string? material, long fileId, CancellationToken ct = default)
+    {
+        if (material is not null)
+        {
+            await ChooseAsync(assetId, material, fileId, ct);
+            return;
+        }
+        await using (var db = catalog.CreateDbContext())
+        {
+            var asset = await db.AllAssets.FirstAsync(a => a.Id == assetId, ct);
+            var file = await db.AssetFiles.IgnoreQueryFilters().AsNoTracking().FirstAsync(f => f.Id == fileId, ct);
+            var old = (await db.AssetFiles.Where(f => f.AssetId == assetId && f.Role == FileRole.Companion && f.VariantOfFileId == null && f.Material == null && (f.Slot == null || f.Slot == "map"))
+                    .ToListAsync(ct))
+                .Where(f => ModelHandler.IsTextureExtension(f.Extension) && TextureNames.KindOf(f.FileName) == TextureMapKind.BaseColor);
+            db.AssetFiles.RemoveRange(old);
+            db.AssetFiles.Add(TextureMatcher.CompanionOf(assetId, file, null, "map", CompanionOrigin.User));
             asset.UserEdited |= EditedFields.Textures;
             await db.SaveChangesAsync(ct);
         }

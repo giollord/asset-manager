@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Core.Platform;
 using AssetManager.Data;
 using AssetManager.Processing.Containers;
@@ -245,6 +245,23 @@ public sealed class AssetExporter(CatalogStore catalog, ILocationResolver resolv
         if (asset is null) return null;
         var location = Ordered(asset).First().Location;
         return resolver.GetOuterPath(location) is { } p && File.Exists(p) ? p : null;
+    }
+
+    /// <summary>
+    /// What Explorer should select for the asset's primary file: inside a container Explorer can browse, else the
+    /// outermost container file (spec "Show in Explorer"); null when its drive is not attached.
+    /// </summary>
+    public async Task<string?> RevealTargetAsync(long assetId, Func<string, bool> canBrowse, CancellationToken ct = default)
+    {
+        var asset = (await LoadAsync([assetId], ct)).SingleOrDefault();
+        return asset?.PrimaryFile is { } f ? resolver.RevealTarget(f.Location, canBrowse) : null;
+    }
+
+    /// <summary>The primary file's full path, containers as folders (spec "Copy the full path"); null when not known.</summary>
+    public async Task<string?> FullPathAsync(long assetId, CancellationToken ct = default)
+    {
+        var asset = (await LoadAsync([assetId], ct)).SingleOrDefault();
+        return asset?.PrimaryFile is { } f ? await resolver.FullPathAsync(f.Location, ct) : null;
     }
 
     private async Task<string?> ResolveAllAsync(IReadOnlyList<AssetFile> files, List<(AssetFile, ResolvedFile)> resolved, CancellationToken ct)

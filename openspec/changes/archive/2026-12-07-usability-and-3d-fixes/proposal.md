@@ -13,9 +13,12 @@ Daily use of the app on a real library (E:\AssetManager, about 63,000 assets, a 
 - The Browse "Source" filter shows each source with its parent path, so sources that share a name (for example the four "Unity Sample" packages) can be told apart. Choosing any of them filters by exactly that source.
 - "Show in Explorer" opens the file explorer inside the archive when Explorer can browse it (for example `E:\Packs\Pack.zip\Models\tree.fbx`). Otherwise it selects the outermost file it can reach. It is also offered in the card context menu, and the full path (including container steps) can be copied.
 
+- The import form clears as soon as an import starts, so more imports can be queued while earlier ones run. The page lists the queued, running and finished imports with their progress and results; imports reach the catalog one after another.
+
 **Jobs and data bugs**
 - Backups become cancellable, report byte progress, and are much faster: a file copy under a pinned read snapshot replaces the single-step SQLite online backup. Only one backup job can be pending or running at a time. An interrupted backup is not resumed; the startup schedule decides again. Leftover `.tmp` files from interrupted backups are cleaned up.
 - An interrupted AI enrichment job continues with the assets still pending, and its done count includes the assets finished before the restart. Already enriched assets are not enriched again.
+- Sources already in the catalog without a pack summary (for example imported with "No AI") can get one afterwards: the AI pack pass ("Pack summary only" on import) runs for them, for all such sources or for one source and its nested sources, without enriching the individual assets.
 - The AI queue panel and the AI jobs use the same numbers. Pending assets that no AI job covers are shown as such, with actions to enrich them or clear them.
 - Kenney models (for example `roadTile_242`, `roadTile_250`) render their own geometry with their own material colours. This means no back-face artifacts, no geometry from other files, and material colours in the correct colour space.
 
@@ -44,7 +47,8 @@ Daily use of the app on a real library (E:\AssetManager, about 63,000 assets, a 
 - `asset-previews`: small images shown enlarged with sharp pixels; no texture matching for formats without materials or UVs (STL); renders that match the file's own geometry and material colours.
 - `asset-export`: reveal in Explorer inside archives, from the context menu as well, and copying the full container path.
 - `catalog-backup`: cancellable, faster backups with progress; a single backup job at a time; no resume of interrupted backups; temp file cleanup.
-- `ai-enrichment`: resuming AI work continues with the remaining assets instead of starting over.
+- `ai-enrichment`: resuming AI work continues with the remaining assets instead of starting over; pack summaries can be run for sources after their import.
+- `asset-import`: imports can be queued from the import page; results stay until dismissed.
 - `job-progress`: the AI queue panel and AI jobs show consistent numbers; pending assets without a job are surfaced.
 
 ## Impact

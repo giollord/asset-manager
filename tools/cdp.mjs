@@ -13,6 +13,8 @@
 //   shot <out.png>               screenshot of the page
 //   console [seconds]            stream console messages and exceptions (default 10 s)
 //   wait "<css selector>" [ms]   wait until a selector exists (default 10000 ms)
+//   move <x> <y> [...x y]        move the mouse (real hover) through the given viewport points
+//   drag <x1> <y1> <x2> <y2>     press the left button at x1,y1, move to x2,y2 in steps, release
 
 const port = process.env.CDP_PORT ?? '9333';
 const [cmd, ...args] = process.argv.slice(2);
@@ -103,6 +105,20 @@ async function main() {
         for (const type of ['dragEnter', 'dragOver', 'drop'])
           await c.send('Input.dispatchDragEvent', { type, x: 700, y: 250, data });
         console.log('dropped', args.length);
+        break;
+      }
+      case 'move': {
+        for (let i = 0; i + 1 < args.length; i += 2)
+          await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Number(args[i]), y: Number(args[i + 1]) });
+        break;
+      }
+      case 'drag': {
+        const [x1, y1, x2, y2] = args.map(Number);
+        const mouse = (type, x, y, extra = {}) => c.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', ...extra });
+        await mouse('mouseMoved', x1, y1, { button: 'none' });
+        await mouse('mousePressed', x1, y1, { buttons: 1, clickCount: 1 });
+        for (let i = 1; i <= 10; i++) await mouse('mouseMoved', x1 + (x2 - x1) * i / 10, y1 + (y2 - y1) * i / 10, { buttons: 1 });
+        await mouse('mouseReleased', x2, y2, { buttons: 0, clickCount: 1 });
         break;
       }
       case 'shot': {

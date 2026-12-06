@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Text.Json;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
@@ -96,6 +96,20 @@ public sealed class JobProgress : IJobProgress
         _job.Total = total;
         _job.EtaSeconds = null;
         _secondsPerItem = null;
+        _lastAdvance = _time.GetUtcNow();
+        _forcePersist = true;
+    });
+
+    /// <summary>Atomic, so the bar never shows the stage at 0 before the already-done items are counted.</summary>
+    public void ResumeStage(string name, int index, int count, long total, long done) => Update(() =>
+    {
+        _job.Stage = name;
+        _job.StageIndex = index;
+        _job.StageCount = Math.Max(count, index + 1);
+        _job.Done = Math.Clamp(done, 0, Math.Max(total, done));
+        _job.Total = total;
+        _job.EtaSeconds = null;
+        _secondsPerItem = null; // the rate is measured from what this run processes
         _lastAdvance = _time.GetUtcNow();
         _forcePersist = true;
     });

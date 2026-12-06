@@ -1,4 +1,4 @@
-@using AssetManager.Core.Jobs
+﻿@using AssetManager.Core.Jobs
 @using AssetManager.Core.Platform
 @using AssetManager.Data.Services
 @implements IDisposable
@@ -108,11 +108,16 @@
 
     private void OnSettings(AppSettings _) => Refresh();
 
-    private Task BackUpNowAsync() => Ui.RunAsync(async () =>
+    /// <summary>Spec "One backup at a time": a request while a backup is pending or running joins it (a pending automatic one becomes manual).</summary>
+    private async Task BackUpNowAsync()
     {
-        await Jobs.EnqueueAsync(CatalogBackupJob.JobType, "Back up the catalog", new BackupPayload(true));
+        var result = await Ui.RunAsync(() => Jobs.SubmitAsync(CatalogBackupJob.JobType, "Back up the catalog", new BackupPayload(true)));
+        if (result is null) return;
         _running = true;
-    }, "Backing up the catalog…");
+        Snackbar.Add(result.Created ? "Backing up the catalog…" : AlreadyRunning, Severity.Info);
+    }
+
+    public const string AlreadyRunning = "A backup is already running.";
 
     private async Task PickFolderAsync()
     {

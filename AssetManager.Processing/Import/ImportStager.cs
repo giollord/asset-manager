@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
 using AssetManager.Data;
@@ -291,7 +291,7 @@ public sealed class ImportStager(
             {
                 var counted = new HashSet<string>();
                 var byPath = list.ToDictionary(e => e.File.RelativePath);
-                foreach (var group in companions.Group(list.Select(e => e.File).ToList(), ct))
+                foreach (var (group, variants) in VariantGrouper.Group(companions.Group(list.Select(e => e.File).ToList(), ct), _log, ct))
                 {
                     var node = byPath[group.Primary.RelativePath].Node;
                     var asset = new Asset
@@ -307,12 +307,26 @@ public sealed class ImportStager(
                     asset.Files.Add(FileOf(group.Primary, node, FileRole.Primary, null, null));
                     foreach (var link in group.Companions)
                         asset.Files.Add(FileOf(link.File, byPath[link.File.RelativePath].Node, FileRole.Companion, link.Material, link.Slot, link.Origin));
+                    // The same model in other formats (design D13): each with its alignment and its own companions.
+                    foreach (var variant in variants)
+                    {
+                        var file = FileOf(variant.Group.Primary, byPath[variant.Group.Primary.RelativePath].Node, FileRole.Variant, null, null);
+                        (file.AlignRotX, file.AlignRotY, file.AlignRotZ) = variant.Align;
+                        asset.Files.Add(file);
+                        foreach (var link in variant.Group.Companions)
+                        {
+                            var companion = FileOf(link.File, byPath[link.File.RelativePath].Node, FileRole.Companion, link.Material, link.Slot, link.Origin);
+                            companion.VariantOf = file;
+                            asset.Files.Add(companion);
+                        }
+                    }
                     foreach (var tag in sharedTags) asset.Tags.Add(new AssetTag { Tag = tag, Origin = TagOrigin.Import });
                     source.Assets.Add(asset);
                     created.Add((asset, node));
                     // A companion shared by several models counts once.
-                    progress.Advance(new[] { group.Primary.RelativePath }.Concat(group.Companions.Select(c => c.File.RelativePath)).Count(counted.Add),
-                        group.Primary.RelativePath);
+                    var groupFiles = new[] { group }.Concat(variants.Select(v => v.Group))
+                        .SelectMany(g => g.Companions.Select(c => c.File.RelativePath).Prepend(g.Primary.RelativePath));
+                    progress.Advance(groupFiles.Count(counted.Add), group.Primary.RelativePath);
                 }
             }
             await db.SaveChangesAsync(ct);

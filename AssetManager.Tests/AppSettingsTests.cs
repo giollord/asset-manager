@@ -1,4 +1,4 @@
-using AssetManager.Core.Settings;
+﻿using AssetManager.Core.Settings;
 using AssetManager.Tests.Fixtures;
 
 namespace AssetManager.Tests;
@@ -17,12 +17,19 @@ public class AppSettingsTests
             s.CatalogPath = @"D:\cat.amdb";
             s.Theme = ThemeMode.Dark;
             s.ChatModelPath = @"D:\m.gguf";
+            s.ViewerGeometry = ViewerGeometry.ShadedWireframe;
+            s.ViewerColor = ViewerColor.Gray;
+            s.ViewerFaces = ViewerFaces.FrontWithBackChecker;
         });
 
         var reloaded = new JsonAppSettingsStore(path).Current;
         Assert.Equal(@"D:\cat.amdb", reloaded.CatalogPath);
         Assert.Equal(ThemeMode.Dark, reloaded.Theme);
         Assert.Equal(@"D:\m.gguf", reloaded.ChatModelPath);
+        Assert.Equal((ViewerGeometry.ShadedWireframe, ViewerColor.Gray, ViewerFaces.FrontWithBackChecker),
+            (reloaded.ViewerGeometry, reloaded.ViewerColor, reloaded.ViewerFaces));
+        var defaults = new AppSettings();
+        Assert.Equal((ViewerGeometry.Shaded, ViewerColor.Textured, ViewerFaces.Both), (defaults.ViewerGeometry, defaults.ViewerColor, defaults.ViewerFaces));
     }
 
     [Fact]

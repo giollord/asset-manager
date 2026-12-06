@@ -36,6 +36,7 @@ public sealed class ImportKit : IAsyncDisposable
     public ReimportService Reimports { get; private set; } = null!;
     public ImportResultsService Results { get; private set; } = null!;
     public ImportCommitter Committer { get; private set; } = null!;
+    public SourceSummaryService Summaries { get; private set; } = null!;
     public AssetManager.Processing.Sync.RescanService Rescan { get; private set; } = null!;
 
     /// <summary>The app settings file the library scan reads (library folders, startup check).</summary>
@@ -77,8 +78,8 @@ public sealed class ImportKit : IAsyncDisposable
         };
         kit.Committer = new ImportCommitter(store, late, kit.Versions);
         kit.Jobs = new JobQueue(store, [new ImportJob(store, kit.Stager, kit.Enricher, kit.Committer), new ImportCommitJob(store, late, kit.Committer),
-            new ReimportJob(store, kit.Processing.Resolver, kit.Previews, previewSettings, late), new EnrichAssetsJob(kit.Enricher),
-            new ConsensusJob(kit.Enricher), new AssetManager.Processing.Jobs.RedetectSpritesJob(kit.Previews, store),
+            new ReimportJob(store, kit.Processing.Resolver, kit.Previews, previewSettings, late), new EnrichAssetsJob(kit.Enricher, store),
+            new ConsensusJob(kit.Enricher), new SummarizeSourcesJob(kit.Enricher), new AssetManager.Processing.Jobs.RedetectSpritesJob(kit.Previews, store),
             new AssetManager.Processing.Sync.RescanJob(kit.Rescan = new AssetManager.Processing.Sync.RescanService(store, kit.Processing.Resolver, classification, kit.Processing.Readers)),
             new AssetManager.Processing.Sync.LibraryScanJob(new AssetManager.Processing.Sync.LibraryScanService(store, kit.Processing.Resolver, settings,
                 classification, kit.Processing.Readers, kit.Versions))], kit.Hub);
@@ -87,6 +88,7 @@ public sealed class ImportKit : IAsyncDisposable
         kit.Imports = new ImportService(store, kit.Stager, kit.Jobs);
         kit.Reimports = new ReimportService(kit.Jobs);
         kit.Results = new ImportResultsService(store);
+        kit.Summaries = new SourceSummaryService(store, kit.Jobs, kit._runtime) { IsAvailable = () => chat is not null };
         return kit;
     }
 

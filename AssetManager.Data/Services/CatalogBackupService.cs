@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text.RegularExpressions;
 using AssetManager.Core;
 using AssetManager.Core.Jobs;
@@ -73,9 +73,20 @@ public sealed partial class CatalogBackupService(
         return List().FirstOrDefault() is not { } last || Clock() - last.CreatedAt >= age;
     }
 
+    /// <summary>How the last backup was copied: "snapshot" (file copy under a pinned read snapshot) or "stepped" (SQLite online backup).</summary>
+    public string? LastCopyMethod { get; private set; }
+
+    /// <summary>Tries to pin an empty-WAL snapshot this often before falling back to the stepped online backup (design D4).</summary>
+    public int SnapshotAttempts { get; init; } = 10;
+
+    /// <summary>Bytes per read/write of the snapshot copy (also the cancellation and progress granularity).</summary>
+    public int CopyChunkBytes { get; init; } = 4 << 20;
+
     /// <summary>Makes a backup of the open catalog and, for automatic ones, prunes the oldest beyond the limit.</summary>
+    /// <param name="progress">Bytes copied so far and the total, as the copy goes.</param>
     /// <exception cref="IOException">Not enough free space, or the copy failed; no backup file is left behind.</exception>
-    public async Task<CatalogBackup> BackupAsync(bool manual, CancellationToken ct = default)
+    /// <exception cref="OperationCanceledException">Cancelled; no backup or temporary file is left behind (spec "Cancelling a backup").</exception>
+    public async Task<CatalogBackup> BackupAsync(bool manual, CancellationToken ct = default, Action<long, long>? progress = null)
     {
         await _gate.WaitAsync(ct);
         try
@@ -83,39 +94,198 @@ public sealed partial class CatalogBackupService(
             var source = CatalogPath;
             var folder = Folder;
             Directory.CreateDirectory(folder);
+            CleanUpLeftovers();
             var needed = Size(source) + Size(source + "-wal");
             if (FreeSpace(folder) is { } free && free < needed)
                 throw new IOException($"Not enough space for a catalog backup in {folder}: it needs {Bytes(needed)}, and {Bytes(free)} is free.");
-
             var target = NewPath(folder, manual);
             var tmp = target + ".tmp";
             try
             {
-                await Task.Run(() =>
+                // On the thread pool: SQLite and the file copy block. The ambient background I/O mode (design D11) flows along.
+                await Task.Run(async () =>
                 {
-                    using var from = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = source, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
-                    using var to = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = tmp, Pooling = false }.ToString());
-                    from.Open();
-                    to.Open();
-                    from.BackupDatabase(to); // one step under a read transaction: a snapshot as of one point in time
-                    using var cmd = to.CreateCommand();
-                    cmd.CommandText = "PRAGMA journal_mode=DELETE;"; // one self-contained file; opening it as a catalog turns WAL on again
-                    cmd.ExecuteNonQuery();
+                    if (await TrySnapshotCopyAsync(source, tmp, progress, ct)) LastCopyMethod = "snapshot";
+                    else
+                    {
+                        TryDelete(tmp);
+                        await SteppedBackupAsync(source, tmp, progress, ct);
+                        LastCopyMethod = "stepped";
+                    }
+                    Finish(tmp);
                 }, ct);
                 File.Move(tmp, target);
             }
             catch
             {
                 TryDelete(tmp);
+                TryDelete(tmp + "-journal");
+                TryDelete(tmp + "-wal");
+                TryDelete(tmp + "-shm");
                 throw;
             }
-            _log.LogInformation("Catalog backed up to {Path}", target);
+            _log.LogInformation("Catalog backed up to {Path} ({Method}, {Size})", target, LastCopyMethod, Bytes(Size(target)));
             if (!manual) Prune();
             return List().First(b => string.Equals(b.Path, target, StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private static SqliteConnection Connect(string file, SqliteOpenMode mode)
+    {
+        var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Mode = mode, Pooling = false, DefaultTimeout = 5 }.ToString());
+        conn.Open();
+        Exec(conn, "PRAGMA busy_timeout=2000;");
+        return conn;
+    }
+
+    private static object? Exec(SqliteConnection conn, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return cmd.ExecuteScalar();
+    }
+
+    /// <summary>
+    /// Design D4: empty the WAL, hold the write lock just long enough to start a read transaction on the empty-WAL snapshot,
+    /// then copy the main file as it is. While that read transaction is open, writers only append to the WAL and no
+    /// checkpoint may write past the snapshot (which is frame 0), so the main file stays exactly that snapshot.
+    /// </summary>
+    /// <returns>False when no empty-WAL snapshot could be pinned (a long reader holds an older one): use the stepped backup.</returns>
+    private async Task<bool> TrySnapshotCopyAsync(string source, string tmp, Action<long, long>? progress, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < SnapshotAttempts; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (attempt > 0) await Task.Delay(200, ct);
+            using var reader = Connect(source, SqliteOpenMode.ReadOnly);
+            using (var writer = Connect(source, SqliteOpenMode.ReadWrite))
+            {
+                try
+                {
+                    using (var cmd = writer.CreateCommand())
+                    {
+                        cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                        using var r = cmd.ExecuteReader();
+                        if (r.Read() && r.GetInt64(0) != 0) continue; // busy: a reader or writer is in the way
+                    }
+                    Exec(writer, "BEGIN IMMEDIATE;");
+                }
+                catch (SqliteException e) when (e.SqliteErrorCode is 5 or 6) { continue; } // SQLITE_BUSY / SQLITE_LOCKED
+                try
+                {
+                    // Nobody can write now. A frame written between the checkpoint and the lock means the snapshot is not
+                    // the main file alone; try again.
+                    if (Size(source + "-wal") != 0) continue;
+                    Exec(reader, "BEGIN;");
+                    Exec(reader, "SELECT COUNT(*) FROM sqlite_master;"); // starts the read transaction on this snapshot
+                }
+                finally
+                {
+                    Exec(writer, "ROLLBACK;");
+                }
+            }
+            try
+            {
+                await CopyFileAsync(source, tmp, progress, ct);
+            }
+            finally
+            {
+                Exec(reader, "COMMIT;");
+            }
+            return true;
+        }
+        _log.LogWarning("Could not pin an empty-WAL snapshot of the catalog; using the stepped backup");
+        return false;
+    }
+
+    private async Task CopyFileAsync(string source, string tmp, Action<long, long>? progress, CancellationToken ct)
+    {
+        await using var from = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, CopyChunkBytes, FileOptions.SequentialScan);
+        var total = from.Length; // the snapshot's size: the main file does not change while the snapshot is held
+        await using var to = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, CopyChunkBytes, FileOptions.None);
+        to.SetLength(total);
+        var buffer = new byte[CopyChunkBytes];
+        long done = 0;
+        progress?.Invoke(0, total);
+        while (done < total)
+        {
+            ct.ThrowIfCancellationRequested();
+            var read = await from.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, total - done)), ct);
+            if (read == 0) throw new IOException("The catalog file ended early during the backup.");
+            await to.WriteAsync(buffer.AsMemory(0, read), ct);
+            done += read;
+            progress?.Invoke(done, total);
+        }
+        await to.FlushAsync(ct);
+    }
+
+    /// <summary>
+    /// The fallback (design D4): SQLite's online backup in steps of <see cref="StepPages"/> pages from a connection that
+    /// holds a read transaction, so other connections' writes do not restart it; cancellable between steps.
+    /// </summary>
+    private static async Task SteppedBackupAsync(string source, string tmp, Action<long, long>? progress, CancellationToken ct)
+    {
+        using var from = Connect(source, SqliteOpenMode.ReadOnly);
+        using var to = Connect(tmp, SqliteOpenMode.ReadWriteCreate);
+        var pageSize = Convert.ToInt64(Exec(from, "PRAGMA page_size;"));
+        Exec(from, "BEGIN;");
+        Exec(from, "SELECT COUNT(*) FROM sqlite_master;");
+        var backup = SQLitePCL.raw.sqlite3_backup_init(to.Handle, "main", from.Handle, "main");
+        if (backup is null) throw new IOException($"The catalog backup could not start: {SQLitePCL.raw.sqlite3_errmsg(to.Handle).utf8_to_string()}");
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var rc = SQLitePCL.raw.sqlite3_backup_step(backup, StepPages);
+                var count = SQLitePCL.raw.sqlite3_backup_pagecount(backup);
+                progress?.Invoke((count - SQLitePCL.raw.sqlite3_backup_remaining(backup)) * pageSize, count * pageSize);
+                if (rc == SQLitePCL.raw.SQLITE_DONE) break;
+                if (rc is SQLitePCL.raw.SQLITE_BUSY or SQLitePCL.raw.SQLITE_LOCKED) await Task.Delay(50, ct);
+                else if (rc != SQLitePCL.raw.SQLITE_OK) throw new IOException($"The catalog backup failed: {SQLitePCL.raw.sqlite3_errstr(rc).utf8_to_string()}");
+            }
+        }
+        finally
+        {
+            SQLitePCL.raw.sqlite3_backup_finish(backup);
+            Exec(from, "COMMIT;");
+        }
+    }
+
+    private const int StepPages = 1024;
+
+    /// <summary>Makes the copy one self-contained file (no WAL) and checks it before it gets its final name.</summary>
+    private static void Finish(string tmp)
+    {
+        using var conn = Connect(tmp, SqliteOpenMode.ReadWrite);
+        Exec(conn, "PRAGMA journal_mode=DELETE;"); // opening it as a catalog turns WAL on again
+        if (Exec(conn, "PRAGMA quick_check;") is not "ok" and var result)
+            throw new IOException($"The catalog backup failed its check: {result}");
+    }
+
+    /// <summary>Spec "Leftover temporary files removed", at startup: waits for a backup that is running now.</summary>
+    public async Task CleanUpLeftoversAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try { CleanUpLeftovers(); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Deletes the temporary files of this catalog's interrupted backups; the caller holds the gate.</summary>
+    private void CleanUpLeftovers()
+    {
+        if (catalog.Path is null || !Directory.Exists(Folder)) return;
+        foreach (var file in Directory.EnumerateFiles(Folder, CatalogName + "-*" + CatalogLocationService.Extension + ".tmp*"))
+        {
+            var name = System.IO.Path.GetFileName(file);
+            var stem = name[..(name.IndexOf(CatalogLocationService.Extension + ".tmp", StringComparison.OrdinalIgnoreCase) + CatalogLocationService.Extension.Length)];
+            if (!BackupName().IsMatch(stem)) continue;
+            TryDelete(file);
+            _log.LogInformation("Deleted leftover backup file {Path}", file);
         }
     }
 
@@ -233,11 +403,38 @@ public sealed class CatalogBackupJob(CatalogBackupService backups) : IJobHandler
 
     public JobPool Pool => JobPool.Io;
 
+    /// <summary>Spec "One backup at a time".</summary>
+    public bool SingleInstance => true;
+
+    /// <summary>An interrupted backup does not resume; the startup schedule decides again (spec "One backup at a time").</summary>
+    public bool ResumeOnStart => false;
+
+    /// <summary>A manual request turns a pending automatic backup into a manual one.</summary>
+    public string MergePendingPayload(string existingPayloadJson, string requestedPayloadJson) =>
+        System.Text.Json.JsonSerializer.Deserialize<BackupPayload>(requestedPayloadJson, JobJson.Options)?.Manual == true ? requestedPayloadJson : existingPayloadJson;
+
+    /// <summary>Progress is counted in MB (the job's done/total drive the bar and the time left); the item says "1.1 GB / 2.3 GB".</summary>
     public async Task RunAsync(JobContext context, CancellationToken ct)
     {
-        context.Progress.SetStage("Backing up the catalog", 0, 1, 1);
-        var backup = await backups.BackupAsync(context.Payload<BackupPayload>().Manual, ct);
-        context.Progress.Advance(1, backup.FileName);
+        const long Mb = 1 << 20;
+        var started = false;
+        long reported = 0;
+        var backup = await backups.BackupAsync(context.Payload<BackupPayload>().Manual, ct, (done, total) =>
+        {
+            if (!started)
+            {
+                started = true;
+                context.Progress.SetStage("Backing up the catalog", 0, 1, Math.Max(1, (total + Mb - 1) / Mb));
+            }
+            var mb = done / Mb;
+            if (mb > reported || done == total)
+            {
+                context.Progress.Advance(Math.Max(0, (done == total ? (total + Mb - 1) / Mb : mb) - reported),
+                    $"{CatalogBackupService.Bytes(done)} / {CatalogBackupService.Bytes(total)}");
+                reported = done == total ? (total + Mb - 1) / Mb : mb;
+            }
+        });
+        context.Progress.SetCurrentItem(backup.FileName);
         context.Progress.SetSummary(new { size = backup.Size });
     }
 }
@@ -249,6 +446,7 @@ public sealed class BackupStartupTask(CatalogBackupService backups, IJobQueue jo
 
     public async Task RunAsync(CancellationToken ct)
     {
+        await backups.CleanUpLeftoversAsync(ct);
         if (backups.IsDue()) await jobs.EnqueueAsync(CatalogBackupJob.JobType, "Back up the catalog", new BackupPayload(false), ct: ct);
     }
 }

@@ -19,6 +19,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Checked-in model files (Kenney road tiles, CC0: see Fixtures/Kenney/License.txt). -->
+    <None Include="Fixtures\Kenney\**" CopyToOutputDirectory="PreserveNewest" LinkBase="Fixtures\Kenney" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\AssetManager.Core\AssetManager.Core.csproj" />
     <ProjectReference Include="..\AssetManager.Data\AssetManager.Data.csproj" />
     <ProjectReference Include="..\AssetManager.Processing\AssetManager.Processing.csproj" />

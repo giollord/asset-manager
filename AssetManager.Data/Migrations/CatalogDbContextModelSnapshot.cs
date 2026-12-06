@@ -219,6 +219,15 @@ namespace AssetManager.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
+                    b.Property<int>("AlignRotX")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AlignRotY")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AlignRotZ")
+                        .HasColumnType("INTEGER");
+
                     b.Property<long>("AssetId")
                         .HasColumnType("INTEGER");
 
@@ -263,6 +272,9 @@ namespace AssetManager.Data.Migrations
                     b.Property<string>("UnityGuid")
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("VariantOfFileId")
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Id");
 
                     b.HasIndex("AssetId");
@@ -272,6 +284,8 @@ namespace AssetManager.Data.Migrations
                     b.HasIndex("Location");
 
                     b.HasIndex("UnityGuid");
+
+                    b.HasIndex("VariantOfFileId");
 
                     b.ToTable("AssetFiles");
                 });
@@ -852,7 +866,14 @@ namespace AssetManager.Data.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
+                    b.HasOne("AssetManager.Core.Domain.AssetFile", "VariantOf")
+                        .WithMany()
+                        .HasForeignKey("VariantOfFileId")
+                        .OnDelete(DeleteBehavior.Cascade);
+
                     b.Navigation("Asset");
+
+                    b.Navigation("VariantOf");
                 });
 
             modelBuilder.Entity("AssetManager.Core.Domain.AssetTag", b =>

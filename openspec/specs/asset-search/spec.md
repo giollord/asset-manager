@@ -65,7 +65,12 @@ From the results and from the asset details, the user SHALL be able to play audi
 - the turntable SHALL start at the primary view, and the left/right and up/down arrow keys SHALL step it while it has focus
 - all renders SHALL be loaded before the first drag, so that steps show no loading gaps
 
-The turntable SHALL replace the single image with a strip of thumbnails in the asset details. In the grid, the renders SHALL keep cycling while the pointer rests on a model card.
+The turntable SHALL replace the single image with a strip of thumbnails in the asset details.
+
+In the grid, a model card SHALL use only the ring of its primary view:
+- while the pointer is over the card's preview image, the pointer's horizontal position SHALL choose the azimuth, without a button pressed: the left edge shows one end of the ring and the right edge the other, covering one full turn across the image
+- while the pointer is on the card but not over the preview image, the card SHALL cycle through that ring's azimuths on its own
+- when the pointer leaves the card, it SHALL show the primary view again
 
 #### Scenario: Play sound in results
 - **WHEN** the user clicks play on a sound asset in the grid
@@ -83,6 +88,18 @@ The turntable SHALL replace the single image with a strip of thumbnails in the a
 - **WHEN** a model's stored renders were made with a different number of rings or azimuths than the current settings
 - **THEN** the turntable still shows them, in one ring in stored order
 
+#### Scenario: Hover position turns a card
+- **WHEN** the pointer moves from the left edge to the right edge of a model card's preview image in the grid, with no button pressed
+- **THEN** the card steps through the 8 azimuths of the primary view's ring in turning order, and stops cycling on its own while the pointer is over the image
+
+#### Scenario: Card animates off the image
+- **WHEN** the pointer rests on a model card's name line
+- **THEN** the card's preview cycles through the azimuths of the primary view's ring only, and never shows renders from the other rings
+
+#### Scenario: Leaving the card
+- **WHEN** the pointer leaves the card
+- **THEN** the card shows its primary view again
+
 ### Requirement: Search by image
 The user SHALL be able to search with an image instead of text, by any of these:
 - dropping an image file on Browse
@@ -98,3 +115,19 @@ The search SHALL rank assets by how similar they are to the image in content and
 #### Scenario: Image not kept
 - **WHEN** the user removes the image chip
 - **THEN** the search returns to the previous query, and the catalog has no new asset or file from the query image
+
+### Requirement: Source filter shows where each source is
+The Browse source filter SHALL label each source with its parent sources, outermost first, so that sources with the same name can be told apart. Sources SHALL be listed in tree order, with nested sources after their parent. Choosing an entry SHALL filter by exactly that source and its nested sources.
+
+#### Scenario: Several sources named alike
+- **GIVEN** four sources named "Unity Sample", nested in four different Kenney packs
+- **WHEN** the user opens the source filter
+- **THEN** each is listed with its own path, such as "kenney_isometric-miniature-farm › … › Unity Sample", and no two entries read the same
+
+#### Scenario: Switch between same-named sources
+- **WHEN** the user picks the "Unity Sample" of the farm pack and then the one of the library pack
+- **THEN** the results change to the library pack's assets, the query in the URL carries the library pack's source id, and the filter shows the library pack's entry as chosen
+
+#### Scenario: Filter from the Sources page
+- **WHEN** the user chooses "Show assets" on a nested source in the Sources page
+- **THEN** Browse opens with that source chosen in the filter, labelled with its path

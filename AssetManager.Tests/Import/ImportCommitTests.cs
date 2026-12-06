@@ -203,7 +203,7 @@ public class ImportCommitTests
     }
 
     [Fact]
-    public async Task Dismiss_hides_results_and_a_new_import_clears_old_skips()
+    public async Task Results_stay_until_dismissed_also_when_another_import_starts()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var kit = await ImportKit.CreateAsync();
@@ -213,13 +213,15 @@ public class ImportCommitTests
 
         var second = await kit.CatalogAsync(new ImportRequest([Path.Combine(kit.Catalog.Dir.Path, "Other")], Depth: AiDepth.None));
 
+        // Spec "Import results": starting another import does not dismiss them (design D18); newest first.
+        Assert.Equal([second, first], (await kit.Imports.OpenSessionsAsync(ct)).Select(s => s.Id));
         await using (var db = kit.Catalog.Db())
-        {
-            Assert.Equal(0, await db.StagedSkips.CountAsync(s => s.SessionId == first, ct));
-            Assert.True(await db.ImportSessions.Where(s => s.Id == first).Select(s => s.ResultsDismissed).SingleAsync(ct));
-        }
-        Assert.Equal([second], (await kit.Imports.OpenSessionsAsync(ct)).Select(s => s.Id));
+            Assert.True(await db.StagedSkips.AnyAsync(s => s.SessionId == first, ct));
 
+        await kit.Imports.DismissAsync(first, ct);
+        await using (var db = kit.Catalog.Db())
+            Assert.Equal(0, await db.StagedSkips.CountAsync(s => s.SessionId == first, ct));
+        Assert.Equal([second], (await kit.Imports.OpenSessionsAsync(ct)).Select(s => s.Id));
         await kit.Imports.DismissAsync(second, ct);
         Assert.Empty(await kit.Imports.OpenSessionsAsync(ct));
     }

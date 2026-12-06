@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Processing.Models;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -103,8 +103,9 @@ public sealed class CompanionResolver(ILogger<CompanionResolver>? logger = null)
                     if (tex is not null) Claim(tex, matName, slot, "model material");
                 }
 
-            // 3. File-name heuristics near the model.
-            foreach (var t in textures)
+            // 3. File-name heuristics near the model (not for formats without materials, design D14).
+            var textured = !ModelHandler.HasNoMaterials(model.Extension);
+            foreach (var t in textured ? textures : [])
             {
                 if (!NearModel(t, model)) continue;
                 if (HeuristicSlot(t.Stem, model.Stem) is { } match) Claim(t, null, match.Slot, "name match");
@@ -115,7 +116,7 @@ public sealed class CompanionResolver(ILogger<CompanionResolver>? logger = null)
 
             // 4. Stripped-name match per material still without a base colour (design D20). A texture claimed by name
             //    for no particular material (step 3) colours every material, so there is nothing left to match.
-            if (!embedded && !links.Any(l => l.Material is null && l.Slot is null or "map"))
+            if (textured && !embedded && !links.Any(l => l.Material is null && l.Slot is null or "map"))
                 foreach (var (matName, refs) in materials)
                 {
                     if (links.Any(l => string.Equals(l.Material, matName, StringComparison.OrdinalIgnoreCase) && l.Slot == "map")) continue;

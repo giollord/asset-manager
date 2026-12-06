@@ -61,6 +61,22 @@ The first build downloads FFmpeg and llama.cpp, verifies their SHA-256 hashes, a
 
 On first start, the app creates its catalog in its data folder (see below). Settings → Catalog can open or create a catalog elsewhere.
 
+#### Portable package (single exe)
+
+To build the same package a release ships (one self-contained `AssetManager.exe` plus the entries listed under [Download](#download)), publish with `-p:Portable=true`:
+
+```powershell
+dotnet publish AssetManager/AssetManager.csproj -c Release -f net10.0-windows10.0.19041.0 -p:Portable=true -o publish/AssetManager
+```
+
+Run `publish/AssetManager/AssetManager.exe`, or copy the whole `publish/AssetManager` folder anywhere. The exe alone does not run: it needs `wwwroot.zip`, and the AI features and audio/video previews need `llama/` and `ffmpeg/` next to it. Because the folder contains the `portable` marker, the app keeps its data in `publish/AssetManager/data`, not in `%LOCALAPPDATA%\AssetManager`. Delete the `portable` file if you want it to use your usual catalog.
+
+The version comes from the checked-out commit's git tags (see [Continuous integration and releases](#continuous-integration-and-releases)). A clone without tags builds as `0.0.0-alpha.0`; run `git fetch --tags` first. To check the package the way CI does:
+
+```powershell
+./tools/check-package.ps1 publish/AssetManager
+```
+
 #### Tests
 
 ```powershell
@@ -115,11 +131,7 @@ To go back to a backup, choose "Restore" next to it in Settings → Backups. Run
 
 The version always comes from the git tags, through [MinVer](https://github.com/adamralph/minver) (a build-time package in [`Directory.Build.props`](Directory.Build.props)): a build of the commit tagged `v1.2.0` is `1.2.0`, and a build five commits later is `1.2.1-alpha.0.5`. Both CI jobs check out the full history with tags; a clone without them builds as `0.0.0-alpha.0`.
 
-The llama.cpp and FFmpeg downloads are cached between runs, keyed on the csproj files that pin them. The same publish runs locally, with the version of the checked-out commit:
-
-```powershell
-dotnet publish AssetManager/AssetManager.csproj -c Release -f net10.0-windows10.0.19041.0 -p:Portable=true -o publish/AssetManager
-```
+The llama.cpp and FFmpeg downloads are cached between runs, keyed on the csproj files that pin them. The same publish runs locally: see [Portable package (single exe)](#portable-package-single-exe).
 
 ## AI models
 

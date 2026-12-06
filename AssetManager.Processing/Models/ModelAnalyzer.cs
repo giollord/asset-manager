@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using AssetManager.Core.Domain;
 using AssetManager.Processing.Settings;
 using Assimp;
@@ -11,6 +11,18 @@ public sealed class LoadedModel(Scene scene, string path) : IDisposable
 {
     public Scene Scene { get; } = scene;
     public string Path { get; } = path;
+
+    /// <summary>
+    /// The file's material colours are display (sRGB) colours, not glTF's linear factors: every format but glTF, and glTF
+    /// written by <c>obj2gltf</c>, which copied the MTL's <c>Kd</c> as it was (design D8).
+    /// </summary>
+    public bool SrgbColors { get; init; }
+
+    /// <summary>Planar groups whose fan-split concave faces were re-triangulated on load (see <see cref="WindingRepair"/>).</summary>
+    public int RepairedFaces { get; init; }
+
+    /// <summary>The GLB for the renderer, with this file's colours converted to linear.</summary>
+    public byte[] ToGlb(bool animated = false) => GlbWriter.Write(Scene, animated, SrgbColors);
 
     public void Dispose() => Scene.Clear();
 }
@@ -46,12 +58,52 @@ public static class ModelAnalyzer
         }
         // Animation-only files (a skeleton and clips, no mesh) are kept; they preview as a stick figure.
         if (scene is null || (!scene.HasMeshes && !scene.HasAnimations)) throw new InvalidDataException("The model contains no meshes.");
-        return new LoadedModel(scene, path);
+        var repaired = WindingRepair.Repair(scene);
+        return new LoadedModel(scene, path) { SrgbColors = HasSrgbColors(path), RepairedFaces = repaired };
+    }
+
+    /// <summary>See <see cref="LoadedModel.SrgbColors"/>.</summary>
+    public static bool HasSrgbColors(string path)
+    {
+        var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
+        if (ext is not (".gltf" or ".glb")) return true;
+        return GltfGenerator(path)?.StartsWith("obj2gltf", StringComparison.OrdinalIgnoreCase) == true;
+    }
+
+    /// <summary>The <c>asset.generator</c> of a glTF or GLB file; null when it has none or cannot be read.</summary>
+    public static string? GltfGenerator(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            var head = new byte[20];
+            if (stream.Read(head) == 20 && head.AsSpan(0, 4).SequenceEqual("glTF"u8))
+            {
+                var length = BitConverter.ToInt32(head, 12);
+                if (length is <= 0 or > 64 << 20) return null;
+                var json = new byte[length];
+                stream.ReadExactly(json);
+                return Generator(json);
+            }
+            stream.Position = 0;
+            if (stream.Length > 64 << 20) return null;
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+            return Generator(memory.ToArray());
+        }
+        catch (Exception e) when (e is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        static string? Generator(byte[] json) =>
+            System.Text.Json.Nodes.JsonNode.Parse(json)?["asset"]?["generator"]?.GetValue<string>();
     }
 
     /// <summary>Writes the loaded scene as binary glTF (GLB) in memory, for the renderer (see <see cref="GlbWriter"/>).</summary>
     /// <param name="animated">Also write the skin and the animation clips (for animation previews and the viewer).</param>
-    public static byte[] ToGlb(Scene scene, bool animated = false) => GlbWriter.Write(scene, animated);
+    /// <param name="srgbColors">The scene's material colours are sRGB (<see cref="LoadedModel.SrgbColors"/>).</param>
+    public static byte[] ToGlb(Scene scene, bool animated = false, bool srgbColors = false) => GlbWriter.Write(scene, animated, srgbColors);
 
     /// <summary>Clips shorter than this are a pose (e.g. a bind-pose take), not an animation.</summary>
     public const double MinClipSeconds = 0.2;

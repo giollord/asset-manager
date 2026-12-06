@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -18,7 +18,8 @@ public static class GlbWriter
 {
     private const int ArrayBuffer = 34962, ElementArrayBuffer = 34963, Float = 5126, UnsignedInt = 5125, UnsignedShort = 5123;
 
-    public static byte[] Write(Scene scene, bool animated = false)
+    /// <param name="srgbColors">Material colours are sRGB display colours: written as glTF's linear factors (design D8).</param>
+    public static byte[] Write(Scene scene, bool animated = false, bool srgbColors = false)
     {
         var bin = new MemoryStream();
         var bufferViews = new JsonArray();
@@ -120,11 +121,16 @@ public static class GlbWriter
                 ["name"] = material.Name ?? "",
                 ["pbrMetallicRoughness"] = new JsonObject
                 {
-                    ["baseColorFactor"] = new JsonArray(Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), opacity),
+                    ["baseColorFactor"] = srgbColors
+                        ? new JsonArray(SrgbToLinear(color.X), SrgbToLinear(color.Y), SrgbToLinear(color.Z), opacity)
+                        : new JsonArray(Clamp01(color.X), Clamp01(color.Y), Clamp01(color.Z), opacity),
                     ["metallicFactor"] = 0f,
                     ["roughnessFactor"] = 0.9f,
                 },
             };
+            // Single-sided unless the file says otherwise: back faces must not show through other geometry (spec
+            // "Renders match the model file"). The viewer's face mode can still draw both sides.
+            if (TwoSided(material)) gltf["doubleSided"] = true;
             if (opacity < 1) gltf["alphaMode"] = "BLEND";
             materials.Add(gltf);
         }
@@ -264,6 +270,24 @@ public static class GlbWriter
     }
 
     private static float Clamp01(float v) => Math.Clamp(v, 0, 1);
+
+    /// <summary>
+    /// Assimp's two-sided flag. The glTF importer stores it as a one-byte buffer, which <see cref="Material.IsTwoSided"/>
+    /// (read as an integer) reports as false.
+    /// </summary>
+    public static bool TwoSided(Material material)
+    {
+        if (material.IsTwoSided) return true;
+        var p = material.GetAllProperties().FirstOrDefault(p => p.Name == "$mat.twosided");
+        return p is { PropertyType: PropertyType.Buffer } && p.RawData is { Length: > 0 } raw && raw.Any(b => b != 0);
+    }
+
+    /// <summary>The sRGB transfer function's inverse (IEC 61966-2-1).</summary>
+    public static float SrgbToLinear(float c)
+    {
+        c = Clamp01(c);
+        return c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+    }
 
     private static float[] MatrixValues(Matrix4x4 t) =>
         [t.M11, t.M12, t.M13, t.M14, t.M21, t.M22, t.M23, t.M24, t.M31, t.M32, t.M33, t.M34, t.M41, t.M42, t.M43, t.M44];

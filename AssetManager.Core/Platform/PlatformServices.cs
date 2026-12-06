@@ -1,4 +1,4 @@
-namespace AssetManager.Core.Platform;
+﻿namespace AssetManager.Core.Platform;
 
 /// <summary>Thrown by a host that cannot provide a platform feature (for example the Web dev host).</summary>
 public sealed class PlatformFeatureNotSupportedException(string feature)
@@ -32,6 +32,9 @@ public interface IShellService
 
     /// <summary>Reveals a file in the file explorer.</summary>
     Task RevealAsync(string path, CancellationToken ct = default);
+
+    /// <summary>Whether the file explorer opens files with this extension (".zip") as folders (design D16).</summary>
+    bool CanBrowseInto(string extension) => string.Equals(extension, ".zip", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>A mounted volume identified independently of its drive letter.</summary>

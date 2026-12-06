@@ -1,4 +1,4 @@
-using AssetManager.AI.Import;
+﻿using AssetManager.AI.Import;
 using AssetManager.Core.Domain;
 using AssetManager.Core.Jobs;
 using AssetManager.Core.Platform;
@@ -52,43 +52,70 @@ public class ImportPageTests : BunitContext
 
         var page = Render<AssetManager.Shared.Pages.Import>();
 
-        page.WaitForAssertion(() => Assert.NotNull(page.Find("#import-results .result-source")));
+        page.WaitForAssertion(() => Assert.NotNull(page.Find(".import-results .result-source")));
+        PageTitleAssert.TitleInAppBarOnly(page, "Import");
         Assert.Empty(page.FindAll("#confirm-import"));
-        Assert.Contains("The import is in the catalog.", page.Find("#import-committed").TextContent);
-        Assert.Contains("3 assets in 2 sources", page.Find("#import-results-summary").TextContent);
+        Assert.Contains("The import is in the catalog.", page.Find(".import-committed").TextContent);
+        Assert.Contains("3 assets in 2 sources", page.Find(".import-results-summary").TextContent);
         var forest = page.FindAll(".result-source").Single(e => e.TextContent.Contains("Forest Pack"));
         Assert.Contains("2 assets", forest.QuerySelector(".result-added")!.TextContent);
         Assert.StartsWith("browse?q=", forest.QuerySelector("a.result-source-name")!.GetAttribute("href"));
         // The skipped items with their reasons (the panel's rows are rendered when it is expanded).
         page.FindAll(".result-skips .mud-expand-panel-header").First().Click();
         page.WaitForAssertion(() => Assert.Contains(page.FindAll(".result-skip"), r => r.TextContent.Contains("script (noted)")));
-
-        page.Find("#dismiss-results").Click();
-
-        page.WaitForAssertion(() => Assert.Empty(page.FindAll("#import-results")));
+        // The form is there next to the results (spec "Queueing imports").
         Assert.NotNull(page.Find("#start-import"));
+
+        page.Find(".dismiss-results").Click();
+
+        page.WaitForAssertion(() => Assert.Empty(page.FindAll(".import-session")));
         Assert.Empty(await kit.Imports.OpenSessionsAsync(Ct));
     }
 
+    /// <summary>Spec "Queueing imports": the form clears at once and the imports are listed with their results.</summary>
     [Fact]
-    public async Task Starting_an_import_ends_in_the_results_step()
+    public async Task Starting_an_import_clears_the_form_so_more_can_be_queued()
     {
         await using var kit = await ImportKit.CreateAsync();
-        var folder = Path.Combine(kit.Catalog.Dir.Path, "Pack");
         kit.Catalog.Dir.Write("Pack/rock.png", ImportStagingTests.Png(ImageMagick.MagickColors.Gray));
+        kit.Catalog.Dir.Write("Other/tree.png", ImportStagingTests.Png(ImageMagick.MagickColors.Green));
         kit.SettingsStore.Update(s => s.DefaultAiDepth = AiDepth.None);
         var drops = new FileDropBroker();
         Use(kit);
         Services.AddSingleton(drops);
-        drops.Publish([folder]);
+        drops.Publish([Path.Combine(kit.Catalog.Dir.Path, "Pack")]);
         Render<MudBlazor.MudPopoverProvider>();
         var page = Render<AssetManager.Shared.Pages.Import>();
         page.WaitForAssertion(() => Assert.Contains("Pack", page.Find("#import-inputs").TextContent));
+        page.Find("#shared-tag-input").Input("rocks");
+        page.Find("#shared-tag-input").KeyDown("Enter");
 
         page.Find("#start-import").Click();
 
-        page.WaitForAssertion(() => Assert.Contains("1 asset in 1 source", page.Find("#import-results-summary").TextContent), TimeSpan.FromSeconds(30));
-        Assert.Empty(page.FindAll("#confirm-import"));
-        Assert.Empty(page.FindAll("#stop-ai"));
+        page.WaitForAssertion(() => Assert.Single(page.FindAll(".import-session")));
+        Assert.Empty(page.FindAll("#import-inputs"));
+        Assert.Empty(page.FindAll("#shared-tags .mud-chip"));
+        Assert.True(page.Find("#start-import").HasAttribute("disabled"));
+
+        // A drop while the first import runs goes to the form, and a second import queues.
+        drops.Publish([Path.Combine(kit.Catalog.Dir.Path, "Other")]);
+        page.WaitForAssertion(() => Assert.Contains("Other", page.Find("#import-inputs").TextContent));
+        page.Find("#start-import").Click();
+
+        page.WaitForAssertion(() => Assert.Equal(2, page.FindAll(".import-session").Count));
+        Assert.Equal(["Other", "Pack"], page.FindAll(".import-session-title").Select(t => t.TextContent));
+        page.WaitForAssertion(() =>
+        {
+            var summaries = page.FindAll(".import-results-summary").Select(e => e.TextContent).ToList();
+            Assert.Equal(2, summaries.Count);
+            Assert.All(summaries, t => Assert.Contains("1 asset in 1 source", t));
+        }, TimeSpan.FromSeconds(30));
+        Assert.Empty(page.FindAll(".stop-ai"));
+        // Results show at the commit; "Dismiss finished" takes the imports whose job has ended.
+        foreach (var s in await kit.Imports.OpenSessionsAsync(Ct)) await kit.Jobs.WaitAsync(s.JobId!.Value, Ct);
+
+        page.Find("#dismiss-finished").Click();
+        page.WaitForAssertion(() => Assert.Empty(page.FindAll(".import-session")));
+        Assert.Empty(await kit.Imports.OpenSessionsAsync(Ct));
     }
 }

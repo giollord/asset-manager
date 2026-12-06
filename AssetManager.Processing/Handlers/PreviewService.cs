@@ -1,4 +1,4 @@
-using AssetManager.Core.Domain;
+﻿using AssetManager.Core.Domain;
 using AssetManager.Data;
 using AssetManager.Processing.Containers;
 using AssetManager.Processing.Models;
@@ -12,12 +12,26 @@ namespace AssetManager.Processing.Handlers;
 
 public sealed record RegenerationResult(int Regenerated, IReadOnlyList<SkippedAsset> Skipped);
 
+/// <summary>What the 3D viewer loads: a model's GLB, textures and orientation, from its original (tests replace it).</summary>
+public interface IViewerRequestSource
+{
+    /// <exception cref="OriginalUnavailableException">The original cannot be reached.</exception>
+    Task<ModelRenderRequest> ViewerRequestAsync(long assetId, CancellationToken ct = default) => ViewerRequestAsync(assetId, null, ct);
+
+    /// <summary>The model as one of its format variants (<paramref name="fileId"/>; null: the primary), aligned to the primary (design D13).</summary>
+    Task<ModelRenderRequest> ViewerRequestAsync(long assetId, long? fileId, CancellationToken ct = default);
+
+    /// <summary>A texture file as the browser can decode it (an atlas the user switches to).</summary>
+    Task<(string Mime, byte[] Bytes)> TextureAsync(long fileId, CancellationToken ct = default);
+}
+
 /// <summary>
 /// Regenerates metadata and previews of catalogued assets with the current preview settings (originals or stored
 /// copies must be reachable), and finds assets whose previews were made with older settings.
 /// </summary>
 public sealed class PreviewService(
     CatalogStore catalog, ILocationResolver resolver, AssetProcessor processor, PreviewSettings settings, ILogger<PreviewService>? logger = null)
+    : IViewerRequestSource
 {
     private readonly ILogger _log = logger ?? (ILogger)NullLogger.Instance;
 
@@ -54,7 +68,9 @@ public sealed class PreviewService(
     /// The GLB and textures of a model for the interactive viewer in the asset details, read from the original or
     /// the stored copy. Throws <see cref="OriginalUnavailableException"/> when neither can be reached.
     /// </summary>
-    public async Task<ModelRenderRequest> ViewerRequestAsync(long assetId, CancellationToken ct = default)
+    public Task<ModelRenderRequest> ViewerRequestAsync(long assetId, CancellationToken ct = default) => ViewerRequestAsync(assetId, null, ct);
+
+    public async Task<ModelRenderRequest> ViewerRequestAsync(long assetId, long? fileId, CancellationToken ct = default)
     {
         var options = await settings.GetAsync(ct);
         await using var db = catalog.CreateDbContext();
@@ -63,22 +79,93 @@ public sealed class PreviewService(
         var leases = new List<ResolvedFile>();
         try
         {
-            var primary = await resolver.ResolveAsync(asset.PrimaryFile, ct);
+            var shown = fileId is { } id && id != asset.PrimaryFile.Id
+                ? asset.Files.FirstOrDefault(f => f.Id == id && f.Role == FileRole.Variant) ?? throw new InvalidOperationException("Not a format of this model.")
+                : asset.PrimaryFile;
+            var primary = await resolver.ResolveAsync(shown, ct);
             leases.Add(primary);
             var companions = new List<CompanionInput>();
-            foreach (var f in asset.Files.Where(f => f.Role == FileRole.Companion))
+            foreach (var f in asset.Files.Where(f => shown.Role == FileRole.Variant ? f.Role == FileRole.Companion && f.VariantOfFileId == shown.Id : f.OfPrimary))
             {
                 var local = await resolver.ResolveAsync(f, ct);
                 leases.Add(local);
                 companions.Add(new CompanionInput(f, local.Path, f.Material, f.Slot));
             }
-            var item = new HandlerItem { Asset = asset, PrimaryPath = primary.Path, Companions = companions };
-            return await Task.Run(() => ModelHandler.BuildRenderRequest(item, options, animated: asset.Type == AssetType.Animation), ct);
+            var item = new HandlerItem
+            {
+                Asset = asset, PrimaryPath = primary.Path, Companions = companions, Align = (shown.AlignRotX, shown.AlignRotY, shown.AlignRotZ),
+            };
+            var request = await Task.Run(() => ModelHandler.BuildRenderRequest(item, options, animated: asset.Type == AssetType.Animation), ct);
+            var formats = asset.Files.Any(f => f.Role == FileRole.Variant)
+                ? asset.Files.Where(f => f.Role is FileRole.Primary or FileRole.Variant)
+                    .OrderBy(f => f.Role).ThenBy(f => Import.VariantGrouper.FormatRank(f.Extension)).ThenBy(f => f.Extension)
+                    .Select(f => new ModelFormat(f.Id, f.Extension.TrimStart('.').ToUpperInvariant(), f.RelativePath.Replace('\\', '/'), f.Role == FileRole.Primary)).ToList()
+                : [];
+            return request with { Atlases = await AtlasSetsAsync(db, asset, companions, ct), Formats = formats, FileId = shown.Id };
         }
         finally
         {
             foreach (var l in leases) l.Dispose();
         }
+    }
+
+    /// <summary>
+    /// For each base-colour companion with a variant name, the source's textures of the same family and pixel size
+    /// (design D12); only sets with an alternative are returned.
+    /// </summary>
+    private static async Task<IReadOnlyList<AtlasSet>> AtlasSetsAsync(CatalogDbContext db, Asset asset, IReadOnlyList<CompanionInput> companions, CancellationToken ct)
+    {
+        var maps = companions
+            .Where(c => c.Slot is null or "map" && ModelHandler.IsTextureExtension(c.File.Extension) && TextureNames.KindOf(c.File.FileName) == TextureMapKind.BaseColor)
+            .Select(c => (Companion: c, Family: TextureNames.AtlasFamily(c.File.FileName)))
+            .Where(x => x.Family is not null).ToList();
+        if (maps.Count == 0) return [];
+        var pool = (await db.AssetFiles.AsNoTracking()
+                .Where(f => f.Asset.SourceId == asset.SourceId && f.Role == FileRole.Primary && (f.Asset.Type == AssetType.Texture || f.Asset.Type == AssetType.Image))
+                .Select(f => new { f.Id, f.FileName, f.RelativePath, f.Extension, f.Asset.Image }).ToListAsync(ct))
+            .Where(f => ModelHandler.IsTextureExtension(f.Extension) && f.Image is not null)
+            .Select(f => (f.Id, f.FileName, Path: f.RelativePath.Replace('\\', '/'), Family: TextureNames.AtlasFamily(f.FileName), Size: (f.Image!.Width, f.Image.Height)))
+            .Where(f => f.Family is not null).ToList();
+
+        var sets = new List<AtlasSet>();
+        foreach (var (c, family) in maps)
+        {
+            var path = c.File.RelativePath.Replace('\\', '/');
+            var own = pool.FirstOrDefault(f => string.Equals(f.Path, path, StringComparison.OrdinalIgnoreCase));
+            (int, int)? size = own.Id != 0 ? own.Size : ImageSize(c.LocalPath);
+            if (size is null) continue;
+            var choices = pool.Where(f => f.Family == family && f.Size == size && !string.Equals(f.Path, path, StringComparison.OrdinalIgnoreCase))
+                .GroupBy(f => f.Path, StringComparer.OrdinalIgnoreCase).Select(g => g.First())
+                .Select(f => new AtlasChoice(f.Id, f.FileName)).ToList();
+            if (choices.Count == 0) continue;
+            var current = new AtlasChoice(own.Id != 0 ? own.Id : c.File.Id, c.File.FileName);
+            if (sets.Any(s => s.Material == c.Material && s.CurrentFileId == current.FileId)) continue;
+            sets.Add(new AtlasSet(c.Material, current.FileId,
+                [.. choices.Append(current).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)]));
+        }
+        return sets;
+
+        static (int, int)? ImageSize(string path)
+        {
+            try
+            {
+                var info = new ImageMagick.MagickImageInfo(path);
+                return ((int)info.Width, (int)info.Height);
+            }
+            catch (Exception e) when (e is ImageMagick.MagickException or IOException)
+            {
+                return null;
+            }
+        }
+    }
+
+    public async Task<(string Mime, byte[] Bytes)> TextureAsync(long fileId, CancellationToken ct = default)
+    {
+        await using var db = catalog.CreateDbContext();
+        var file = await db.AssetFiles.IgnoreQueryFilters().AsNoTracking().Include(f => f.Stored).FirstAsync(f => f.Id == fileId, ct);
+        using var local = await resolver.ResolveAsync(file, ct);
+        var bytes = await File.ReadAllBytesAsync(local.Path, ct);
+        return await Task.Run(() => ModelHandler.ForBrowser(bytes), ct);
     }
 
     public sealed record ProcessOutcome(bool Processed, SkippedAsset? Skipped, string? Name, string? PreviewError);
@@ -122,7 +209,7 @@ public sealed class PreviewService(
             var primary = await resolver.ResolveAsync(asset.PrimaryFile, ct);
             leases.Add(primary);
             var companions = new List<CompanionInput>();
-            foreach (var f in asset.Files.Where(f => f.Role == FileRole.Companion))
+            foreach (var f in asset.Files.Where(f => f.OfPrimary))
             {
                 var local = await resolver.ResolveAsync(f, ct);
                 leases.Add(local);

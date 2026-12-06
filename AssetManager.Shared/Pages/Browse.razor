@@ -1,4 +1,4 @@
-@page "/browse"
+﻿@page "/browse"
 @using AssetManager.AI.Enrichment
 @using AssetManager.Core.Domain
 @using AssetManager.Core.Search
@@ -21,7 +21,7 @@
 @inject ImageQueryCache ImageQueries
 @inject IServiceProvider ServiceProvider
 
-<PageTitle>Browse</PageTitle>
+<AppPageTitle Title="Browse" />
 
 <AssetDetailsDrawer AssetId="_details" OnClose="() => _details = null" />
 
@@ -104,11 +104,15 @@
                 <MudSelectItem T="long?" Value="c.Id">@c.Name (@c.Count)</MudSelectItem>
             }
         </MudSelect>
+        @* Spec "Source filter shows where each source is": tree order, each source labelled with its parent path, so sources
+           with the same name ("Unity Sample" in several packs) read differently and the select never confuses them. *@
         <MudSelect T="long?" Label="Source" Value="_query.SourceId" ValueChanged="v => SetQuery(_query with { SourceId = v })" Margin="Margin.Dense"
-                   Dense="true" Clearable="true" id="source-filter">
-            @foreach (var s in _sources)
+                   Dense="true" Clearable="true" id="source-filter" ToStringFunc="SourceLabel">
+            @foreach (var n in _sourceNodes)
             {
-                <MudSelectItem T="long?" Value="s.Id">@s.Name (@s.Count)</MudSelectItem>
+                <MudSelectItem T="long?" Value="n.Source.Id" title="@n.PathLabel">
+                    <span class="source-option" data-id="@n.Source.Id">@n.PathLabel (@n.Source.Count)</span>
+                </MudSelectItem>
             }
         </MudSelect>
 
@@ -253,6 +257,10 @@
     private int _previewVersion; // bumped when the catalog changes, so cards reload regenerated previews
     private IReadOnlyList<CollectionCount> _collections = [];
     private IReadOnlyList<SourceCount> _sources = [];
+    private IReadOnlyList<SourceNode> _sourceNodes = [];
+
+    private string SourceLabel(long? id) =>
+        id is null ? "" : _sourceNodes.FirstOrDefault(n => n.Source.Id == id)?.PathLabel ?? $"#{id}";
     private IReadOnlyList<string> _tags = [];
     private ElementReference _grid;
     private Virtualize<Row>? _virtualize;
@@ -434,6 +442,7 @@
         {
             _collections = await Stats.CollectionsAsync();
             _sources = await Stats.SourcesAsync();
+            _sourceNodes = SourceTree.Flatten(_sources);
             _tags = (await Stats.TagsAsync()).Select(t => t.Name).ToList();
         }
         catch (Exception e) when (e is InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)

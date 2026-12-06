@@ -1,24 +1,22 @@
-@using AssetManager.Core.Domain
-@implements IDisposable
+﻿@using AssetManager.Core.Domain
+@implements IAsyncDisposable
+@inject IJSRuntime JS
 
 @* One asset tile: preview on the theme's preview surface, name, type, selection checkbox and extra badges. A click or
    double click anywhere on the card counts (design D16); the checkbox and the overlay controls keep their own clicks. *@
 <MudPaper Outlined="true" Class="@CardClass" Style="width: 168px; cursor: pointer" data-id="@AssetId" @onclick="OnCardClick" @ondblclick="OnCardDoubleClick">
     @* The card's content: a right click here opens the asset menu instead of the WebView's (design D17). *@
-    <div class="asset-card-body" @oncontextmenu="OnCardContextMenu" @oncontextmenu:preventDefault="OnContextMenu.HasDelegate">
-        <div class="preview-surface asset-card-preview" style="height: 136px; display: flex; align-items: center; justify-content: center; position: relative"
-             @onmouseenter="StartCycling" @onmouseleave="OnMouseLeave">
+    @* Model hover is driven by cardTurntable.js once the card is first entered (design D10). *@
+    <div class="asset-card-body" @ref="_body" @oncontextmenu="OnCardContextMenu" @oncontextmenu:preventDefault="OnContextMenu.HasDelegate"
+         @onmouseenter="OnEnterAsync" @onmouseleave="OnMouseLeave">
+        <div class="preview-surface asset-card-preview" @ref="_previewBox" style="height: 136px; display: flex; align-items: center; justify-content: center; position: relative">
             @if (_hover is not null)
             {
-                <img src="@_hover" alt="@Name" class="asset-card-animation" style="max-width: 100%; max-height: 136px; object-fit: contain" />
-            }
-            else if (_views is { Count: > 1 } && _viewIndex > 0)
-            {
-                <img src="@_views[_viewIndex]" alt="@Name" class="asset-card-view" data-view="@_viewIndex" style="max-width: 100%; max-height: 136px; object-fit: contain" />
+                <img src="@_hover" alt="@Name" class="asset-card-animation @PreviewClass(_hover)" />
             }
             else if (_preview is not null)
             {
-                <img src="@_preview" alt="@Name" style="max-width: 100%; max-height: 136px; object-fit: contain" />
+                <img src="@_preview" alt="@Name" class="asset-card-image @PreviewClass(_preview)" />
             }
             else
             {
@@ -56,6 +54,20 @@
 </MudPaper>
 
 @code {
+    /// <summary>The card's preview box (CSS pixels).</summary>
+    public const int PreviewWidth = 168, PreviewHeight = 136;
+
+    /// <summary>Fills the box; small images keep sharp pixels (design D9). Cached per URL: the header is decoded once.</summary>
+    private string PreviewClass(string? url)
+    {
+        if (url is null) return AssetManager.Shared.Services.PreviewImage.Fill;
+        if (_classUrl != url) (_classUrl, _class) = (url, AssetManager.Shared.Services.PreviewImage.Class(url, PreviewWidth, PreviewHeight));
+        return _class;
+    }
+
+    private string? _classUrl;
+    private string _class = AssetManager.Shared.Services.PreviewImage.Fill;
+
     [Parameter, EditorRequired] public long AssetId { get; set; }
 
     [Parameter] public string Name { get; set; } = "";
@@ -108,10 +120,12 @@
     /// <summary>Time each model angle shows while cycling.</summary>
     public static TimeSpan ViewInterval { get; set; } = TimeSpan.FromMilliseconds(700);
 
+    private const string Module = "./_content/AssetManager.Shared/js/cardTurntable.js";
+    private ElementReference _body, _previewBox;
+    private IJSObjectReference? _module;
     private IReadOnlyList<string>? _views;
     private string? _hover;
-    private int _viewIndex;
-    private CancellationTokenSource? _cycling;
+    private bool _attached;
 
     private Task OnCardClick(MouseEventArgs e) => OnClick.HasDelegate ? OnClick.InvokeAsync(e) : OnOpen.InvokeAsync(AssetId);
 
@@ -119,43 +133,78 @@
 
     private Task OnCardDoubleClick() => OnClick.HasDelegate ? OnOpen.InvokeAsync(AssetId) : Task.CompletedTask;
 
-    private async Task StartCycling()
+    /// <summary>
+    /// First entry of a model card: hands the primary ring to cardTurntable.js, which then follows the pointer. An
+    /// animation clip shows its animated preview while the pointer is on the card.
+    /// </summary>
+    private async Task OnEnterAsync()
     {
-        if (ModelViews is null || Type is not (AssetType.Model3D or AssetType.Animation) || _cycling is not null) return;
-        var cts = _cycling = new CancellationTokenSource();
-        _views ??= await ModelViews(AssetId);
+        if (ModelViews is null || Type is not (AssetType.Model3D or AssetType.Animation)) return;
         if (Type == AssetType.Animation)
         {
-            if (!cts.IsCancellationRequested) _hover = _views.FirstOrDefault();
+            _views ??= await ModelViews(AssetId);
+            _hover = _views.FirstOrDefault();
             return;
         }
-        if (_views.Count < 2) return;
+        await AttachAsync();
+    }
+
+    private async Task AttachAsync()
+    {
+        if (_attached) return;
+        _attached = true;
+        var id = AssetId;
+        _views ??= await ModelViews!(AssetId);
+        if (id != AssetId || _views.Count < 2) return;
         try
         {
-            using var timer = new PeriodicTimer(ViewInterval);
-            while (await timer.WaitForNextTickAsync(cts.Token))
-            {
-                _viewIndex = (_viewIndex + 1) % _views.Count;
-                StateHasChanged();
-            }
+            _module ??= await JS.InvokeAsync<IJSObjectReference>("import", Module);
+            if (_module is not null) await _module.InvokeVoidAsync("attach", _body, _previewBox, _views, (int)ViewInterval.TotalMilliseconds);
         }
-        catch (OperationCanceledException) { }
+        catch (JSDisconnectedException) { }
     }
 
     private void OnMouseLeave()
     {
-        if (!Spin) StopCycling();
+        if (Type == AssetType.Animation && !Spin) _hover = null;
     }
 
-    private void StopCycling()
+    private async Task SetSpinAsync(bool on)
     {
-        _cycling?.Cancel();
-        _cycling = null;
-        _viewIndex = 0;
-        _hover = null;
+        if (Type == AssetType.Animation)
+        {
+            if (on) await OnEnterAsync(); else _hover = null;
+            return;
+        }
+        if (on) await AttachAsync();
+        try
+        {
+            if (_module is not null) await _module.InvokeVoidAsync("spin", _body, on);
+        }
+        catch (JSDisconnectedException) { }
     }
 
-    public void Dispose() => _cycling?.Cancel();
+    private async Task DetachAsync()
+    {
+        _hover = null;
+        if (!_attached) return;
+        _attached = false;
+        try
+        {
+            if (_module is not null) await _module.InvokeVoidAsync("detach", _body);
+        }
+        catch (JSDisconnectedException) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await DetachAsync();
+        try
+        {
+            if (_module is not null) await _module.DisposeAsync();
+        }
+        catch (JSDisconnectedException) { }
+    }
 
     private string? _preview;
     private (long, int)? _loaded;
@@ -166,20 +215,22 @@
 
     protected override async Task OnParametersSetAsync()
     {
+        if (PreviewUrl is not null && _loaded != (AssetId, PreviewVersion))
+        {
+            if (_loaded is not null)
+            {
+                // Another asset in this card (virtualized grid), or new renders: the next entry loads the ring again.
+                await DetachAsync();
+                _views = null;
+            }
+            _loaded = (AssetId, PreviewVersion);
+            _preview = await PreviewUrl(AssetId);
+        }
         if (Spin != _spinning)
         {
             _spinning = Spin;
-            if (Spin) _ = InvokeAsync(StartCycling);
-            else StopCycling();
+            await SetSpinAsync(Spin);
         }
-        if (PreviewUrl is null || _loaded == (AssetId, PreviewVersion)) return;
-        if (_loaded?.Item1 != AssetId)
-        {
-            StopCycling();
-            _views = null;
-        }
-        _loaded = (AssetId, PreviewVersion);
-        _preview = await PreviewUrl(AssetId);
     }
 
     public static string TypeIcon(AssetType type) => type switch

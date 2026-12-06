@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AssetManager.Core.Domain;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
@@ -83,6 +83,7 @@ public class CatalogDbContext(DbContextOptions<CatalogDbContext> options) : DbCo
         {
             e.Property(f => f.Location).HasConversion(LocationConverter);
             e.HasOne(f => f.Asset).WithMany(a => a.Files).HasForeignKey(f => f.AssetId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(f => f.VariantOf).WithMany().HasForeignKey(f => f.VariantOfFileId).OnDelete(DeleteBehavior.Cascade);
             e.HasIndex(f => f.AssetId);
             e.HasIndex(f => f.FastHash);
             e.HasIndex(f => f.UnityGuid);

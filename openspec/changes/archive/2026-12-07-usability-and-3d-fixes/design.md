@@ -34,9 +34,10 @@ This change bundles 17 items; see proposal.md. Findings from the code and the us
 
 ## Decisions
 
-### D1. Page title in the app bar via a cascading title service
-A small scoped `PageTitleState`, set by each page (one line next to `<PageTitle>`), is read by `MainLayout`. The app bar renders `Asset Manager / <title>`, and the `Typo.h4` headings are removed from the pages. The title text keeps the app bar's drag region; only buttons are `no-drag`.
-- *Alternative*: derive the title from the route. Rejected because Sources/Collections detail views may later want "Sources / <name>", and a state service allows that.
+### D1. Page title in the app bar via Blazor sections
+Each page renders `<AppPageTitle Title="…" />`. It sets the window title (`PageTitle`) and fills a `SectionContent` named `page-title`. `MainLayout` puts the matching `SectionOutlet` after "Asset Manager / " in the app bar, and the `Typo.h4` headings are removed from the pages. The separator hides when no page set a title (`:has` rule in `app.css`). The title text stays in the app bar's drag region; only buttons are `no-drag`.
+- *Alternative*: a scoped title-state service. Rejected: it needs DI in every page test, while sections are built in and work when a page is rendered without the layout.
+- *Alternative*: derive the title from the route. Rejected: detail views may later want "Sources / <name>".
 
 ### D2. Sources tree from `SourceCount` with `ParentId`
 - Add `ParentId` to `SourceCount`. The page builds the tree client-side with a `MudTreeView`.
@@ -48,11 +49,9 @@ Layout: the page becomes a two-column flex. The left pane is `position: sticky; 
 ### D3. Browse source filter uses tree order and path labels
 The labels come from the same `ParentId` data: `A › B › C`, with long middle parts elided. Items are ordered depth-first.
 
-For the "does not change filter" part, write a bUnit test first that picks two same-named entries. Suspected causes:
-- `MudSelect` matches the selected item by its text when texts are equal.
-- The results simply look identical, because each "Unity Sample" holds the same 12 assets.
+For the "does not change filter" part, a bUnit test picks two same-named entries in turn.
 
-Unique labels fix the first cause. The test makes sure the query's `SourceId` changes. If `MudSelect` still misbehaves, switch to a `MudAutocomplete<SourceCount>` keyed by id.
+**Finding.** With identical labels and identical asset counts (as in the live catalog: every "Unity Sample (12)"), the value binding still switches the `SourceId` and the results. The selected text stays the same, though, and the assets of the copies look alike, so the change cannot be seen. Unique path labels (items and `ToStringFunc` for the shown value) fix what the user saw. The test covers both the labels and the switch.
 
 ### D4. Backups: pinned-snapshot file copy instead of the one-step online backup
 Steps:
@@ -100,6 +99,13 @@ First add a fixture test that renders `roadTile_242`/`roadTile_250` (glTF and OB
 4. **Cross-file contamination** ("merged with others"): check that the extraction cache and the renderer's texture/material maps are keyed per file, not per name such as `Mesh1 Group1 Model_1`, which every SketchUp export shares.
 
 Each confirmed cause gets a test.
+
+**Findings** (task 6.2, with `AssetManager.Tests/Fixtures/Kenney` and `KenneyRenderTests`):
+- **Root cause: broken triangulation in the glTF files.** They were written by an early `obj2gltf`, which ear-clipped concave SketchUp faces without the reflex check. Slivers along the curved banks lie outside their face, over the water, and are wound backwards. One whole bank of `roadTile_242` is wound against its normals. The stone tops' signed areas add up to 0 instead of 2.348 m², and the water covers 1.09 m² too much. Forced `DoubleSide` drew all of these triangles and lit the backwards ones from below, so they showed as dark strips and as water over the bank. The OBJ versions are correct. Fix: `WindingRepair` runs on load. Only for a plane group that contains a triangle wound against its normals, it cancels opposite directed edges to recover the face outline, turns each loop to face its normal, and ear-clips it again. It falls back to the original faces when the outline has holes, pinches or overlaps. After the repair, both glTF tiles match the OBJ areas per material and direction.
+- **H1 confirmed:** forced `DoubleSide` made the broken triangles visible. The renderer now keeps the material's side. `GlbWriter` writes `doubleSided` from Assimp's two-sided flag, read from its raw byte, because AssimpNetter's `IsTwoSided` misreads glTF's buffer value.
+- **H2 confirmed:** the colours were too pale. `Kd` values went into `baseColorFactor` unchanged and were then treated as linear. `GlbWriter` now converts sRGB to linear for every format except glTF, and for glTF written by `obj2gltf`, which copied `Kd` unchanged (`ModelAnalyzer.HasSrgbColors`). Other glTF factors pass through.
+- **H3 rejected:** after `SortByPrimitiveType`, each primitive's material name and face count match the source in both formats.
+- **H4 not observed:** each render request carries only its own file's GLB and textures. The "merged" look was the overlapping slivers. The wrong orientation of the zip's OBJ copy (rendered upside down) is a per-asset orientation choice, which the variant group's shared orientation (D13) covers.
 
 ### D9. Small images: CSS sizing plus `image-rendering`
 One `.preview-image` class sets `width: 100%; height: 100%; object-fit: contain`, so small images upscale. For an image whose natural size is below the display box, add `.preview-pixelated` (`image-rendering: pixelated`). The size is known from `ImageInfo` (or `naturalWidth` in JS for turntables). Large images get `image-rendering: auto` for smooth downscaling. Cards, details, `OriginalViewer` and `spriteViewer.js` all use it.
@@ -153,6 +159,24 @@ The axes indicator is a tiny second three.js scene (an `AxesHelper` plus X/Y/Z l
 
 ### D16. Reveal inside containers
 `LocationResolver` gains `RevealTarget(Location)`. It walks the container chain from the outside in while each container is a format Explorer can browse as a folder. That is `.zip`; `.7z`, `.rar` and `.tar*` count only on Windows builds that support them (checked through the shell's registered `Folder` handler for the extension, `AssocQueryString`). The result is the path `outer.zip\inner\path\file`, or the first non-browsable container's path. `WindowsShellService.RevealAsync` keeps using `explorer /select,"<path>"`, which works for paths inside zip folders. If Explorer cannot resolve the path, it falls back to selecting the outer file. "Copy path" joins every step with `\`.
+
+### D17. Pack summaries after import
+
+"Pack summary only" exists on import as `AiDepth.PackOnly`; after an import there was no way to get it. A new `ai.summarize-sources` job (`SummarizeSourcesJob`, payload `SourcesPayload`) runs the same per-source pack pass as the import: `ImportEnricher.PackPassAsync`'s per-source body moves into one method both use. "Without a summary" means `Source.Description is null`, the check the import's pack pass already uses to skip sources it finished before a restart, so a resumed job continues with the remaining sources and counts the rest as done. Sources without assets are left out (the pack pass skips them too).
+
+- Asset AI status is left alone: the import marks pending assets "enriched" (input mode none) at pack depth, but here the assets were already settled ("not enriched", "enriched" or "failed"), and changing them would hide them from "Enrich now"/re-enrich. Pack tags (origin import) and style defaults are still applied, as in the import.
+- Noted files and documents staged during the import are deleted once its results are dismissed, so a later summary sees the asset file list, the sample thumbnails and the documents next to an archive on disk. The summary can be thinner than at import time; acceptable.
+- `SourceSummaryService` picks the sources (all, or a source and its nested sources) and refuses without a usable model, like `ReenrichService`, so nothing is queued that would fail at once.
+- UI: the Sources tree pane gets "Summarize N sources with AI" when N > 0; the source details get "Summarize with AI" when the source or a nested one has no summary.
+
+### D18. Queued imports
+
+The import page was a three-step wizard bound to one session, so a second import could start only after the first was committed. Now the form resets as soon as `ImportService.StartAsync` returns, and the page lists the open sessions below it (`OpenSessionsAsync`: running ones and every committed one not dismissed, newest first), each in an `ImportSessionCard` with the progress, cancel/stop-AI, resume, results and dismiss that the wizard steps had.
+
+- Ordering: import jobs run on the CPU pool (2 workers), so two could stage at once, and neither would see the other's assets in duplicate detection. `ImportJob` therefore waits, before scanning, while any session whose job id is lower than its own is still before the commit (scanning, ready or committing) and its job is pending or running. Job id, not session id, so a resumed earlier session does not jump ahead of imports queued after it. A failed or interrupted earlier import (no active job) is not waited for. The waiting job holds a CPU worker; with one import staging and one waiting this leaves no CPU worker for other jobs until the commit, which is acceptable for an import queue that is usually short.
+- AI stages are not serialized: they already ran after the commit while the user started the next import.
+- Starting an import no longer dismisses earlier results (they could be dismissed before the user saw them); "Dismiss all" clears the finished ones.
+- `SyncResults` drops its "wait until the running import is in the catalog" guard: its imports queue the same way.
 
 ## Risks / Trade-offs
 
